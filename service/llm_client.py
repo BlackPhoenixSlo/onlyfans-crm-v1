@@ -762,6 +762,81 @@ async def _finalize_call(call_id: int | None, **values: Any) -> None:
         log.exception("llm_client: failed to finalize grok_calls id=%s", call_id)
 
 
+@dataclass(frozen=True)
+class ExternalHold:
+    day: str
+    account_id: str | None
+    provider: str
+    reserve_mc: int
+    now: datetime
+    call_id: int | None
+
+    async def done(
+        self,
+        actual_mc: int,
+        *,
+        tokens_in: int | None,
+        ok: bool,
+        latency_ms: int,
+        error: str = "",
+        response: str = "",
+        tokens_out: int | None = None,
+    ) -> None:
+        await _finalize_call(
+            self.call_id,
+            status="done" if ok else "error",
+            error_text=None if ok else error[:2000],
+            response_text=response[:_RESP_TEXT_CAP] if ok else None,
+            latency_ms=latency_ms,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost_cents=actual_mc,
+        )
+        if not ok and actual_mc == 0:
+            await _adjust_daily(
+                self.day, self.account_id, -self.reserve_mc, -1, self.now, self.provider
+            )
+        else:
+            await _adjust_daily(
+                self.day, self.account_id, actual_mc - self.reserve_mc, 0, self.now, self.provider
+            )
+
+
+async def reserve_external(
+    account_id: str | None,
+    provider: str,
+    model: str,
+    reserve_mc: int,
+    *,
+    purpose: str,
+    request: dict,
+    endpoint: str = "",
+) -> ExternalHold:
+    now = datetime.utcnow()
+    day = now.strftime("%Y-%m-%d")
+    cap_mc = int(await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT)
+    await _reserve(day, account_id, int(reserve_mc), cap_mc, now, provider)
+    call_id = await _insert_pending_call(
+        purpose=purpose,
+        provider=provider,
+        account_id=account_id,
+        fan_id=None,
+        model=model,
+        endpoint=endpoint or provider,
+        temperature=0.0,
+        request_body=request,
+        now=now,
+    )
+    return ExternalHold(
+        day=day,
+        account_id=account_id,
+        provider=provider,
+        reserve_mc=int(reserve_mc),
+        now=now,
+        call_id=call_id,
+    )
+
+
 # ── Public entry point ─────────────────────────────────────────────────────
 
 async def chat(

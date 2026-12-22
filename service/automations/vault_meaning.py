@@ -23,6 +23,7 @@ from sqlalchemy import select
 
 import llm_client
 import llm_external
+import vault_describe_jev
 import vault_scripts
 from db.engine import get_session
 from db.models import VaultFolder, VaultFolderItem, VaultItem
@@ -157,11 +158,13 @@ def _normalize(vec: list[float] | array.array) -> array.array | None:
 
 
 def _piece_text(kind: str | None, description: str | None,
-                video_description: str | None, search_text: str | None) -> str:
+                video_description: str | None, search_text: str | None,
+                ai_fields_json: str | None = None) -> str:
     k = str(kind or "").strip().lower()
+    facets = vault_describe_jev.visual_facets(load_json(ai_fields_json, {}) or {})
     parts: list[str] = []
     seen_low: set[str] = set()
-    for raw in (video_description, description, search_text):
+    for raw in (video_description, description, facets, search_text):
         txt = " ".join(str(raw or "").split()).strip()
         low = txt.lower()
         if not txt or low == k or low in seen_low:
@@ -185,6 +188,13 @@ def _solo_flag(ai_fields_json: str | None) -> int:
         return 1
     if vault_scripts.solo_known(fields):
         return -1
+    jev = fields.get("_jev")
+    if isinstance(jev, dict) and jev.get("status") == "ok":
+        pc = str((jev.get("tags") or {}).get("people_count") or "")
+        if pc == "one":
+            return 1
+        if pc == "two_or_more":
+            return -1
     return 0
 
 
@@ -468,7 +478,7 @@ async def _load_live_pieces(account_id: str) -> tuple[list[tuple[PieceMeta, str]
     for row in items:
         mid = int(row[0])
         kind = str(row[1] or "photo").strip().lower()
-        text = _piece_text(kind, row[3], row[4], row[5])
+        text = _piece_text(kind, row[3], row[4], row[5], row[10])
         if not text:
             continue
         for of_lid in _parse_of_folder_ids(row[9]):

@@ -16,6 +16,7 @@ is refreshed. Describe (Qwen3-VL) and folder-membership passes layer on top late
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -865,6 +866,11 @@ import vault_cache  # noqa: E402
 
 import vault_dupes  # noqa: E402
 import vault_ai_brief  # noqa: E402  (canonical FLAG_KEYS + flags_known)
+import vault_ai_vision_decide  # noqa: E402
+import vault_describe_jev  # noqa: E402
+import vault_jev  # noqa: E402
+import vault_jev_flags  # noqa: E402
+import vault_jev_rules  # noqa: E402
 import vault_scripts  # noqa: E402
 import vault_ai_fix  # noqa: E402  (operator resolution of describe/flags disputes)
 
@@ -1594,14 +1600,96 @@ def _assert_vision_model(model: str) -> None:
                             detail={"error": "model_not_vision", "model": model})
 
 
-async def _flags_one(account_id: str, media_id: int,
-                     model: str = "qwen3-vl-30b") -> dict[str, Any]:
-    """Ask the three booleans for one item and MERGE them into its existing
-    `ai_fields_json`. Never rewrites the description, tags or taxonomy — this is
-    an enrichment pass, so a cheap call can't damage an expensive one.
+def _decode_data_urls(images: list[str]) -> list[bytes]:
+    out: list[bytes] = []
+    for u in images:
+        _, sep, b64 = str(u or "").partition(",")
+        if not sep or not b64:
+            continue
+        try:
+            out.append(base64.b64decode(b64))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
-    Photos ask once. Clips ask `_FLAGS_VIDEO_FRAMES` times, one frame per call,
-    and fold with `_fold_clip_flags`.
+
+async def _jev_stamp_one(
+    account_id: str,
+    item: VaultItem,
+    images: list[str],
+    *,
+    force: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Run Jev visual tagging on already-collected still/frame data-URLs and
+    persist `_jev` + derived exposure flags onto `VaultItem`.
+
+    Returns `(updated_ai_fields, jev_res_or_None)`. `jev_res` is None when the
+    item already has a current Jev reading (and `force` is False).
+    """
+    prev = load_json(item.ai_fields_json, {}) or {}
+    locked = set(load_json(item.locked_fields_json, []) or [])
+    if not force and vault_jev_rules.ai_read(prev):
+        if not vault_jev_flags.row_in_sync(prev, item.locked_fields_json, tier=item.explicitness_tier):
+            synced = vault_jev_flags.apply(prev, prev.get(vault_jev_rules.JEV_KEY), locked)
+            tier = vault_jev_flags.column_tier(synced, item.explicitness_tier, locked)
+            async with get_session() as s:
+                await s.execute(
+                    update(VaultItem)
+                    .where(VaultItem.account_id == account_id, VaultItem.media_id == item.media_id)
+                    .values(
+                        ai_fields_json=json.dumps(synced, ensure_ascii=False, default=str),
+                        explicitness_tier=tier,
+                    )
+                )
+                await s.commit()
+            return synced, None
+        return prev, None
+
+    raw_frames = _decode_data_urls(images)
+    if not raw_frames:
+        return prev, {"ok": False, "status": "fetch_failed", "detail": "unreadable image frames", "cost_millicents": 0}
+
+    if item.kind == "video":
+        res = await vault_jev.run_video(
+            account_id, raw_frames, src="frames", review=None,
+            nbytes=sum(len(b) for b in raw_frames),
+        )
+    else:
+        res = await vault_jev.run(account_id, raw_frames[0])
+
+    now = datetime.utcnow()
+    merged = vault_jev.merge(prev, res, now)
+    if res.get("ok"):
+        merged = vault_jev_flags.apply(merged, merged.get(vault_jev_rules.JEV_KEY), locked)
+    tier = vault_jev_flags.column_tier(merged, item.explicitness_tier, locked)
+    async with get_session() as s:
+        await s.execute(
+            update(VaultItem)
+            .where(VaultItem.account_id == account_id, VaultItem.media_id == item.media_id)
+            .values(
+                ai_fields_json=json.dumps(merged, ensure_ascii=False, default=str),
+                explicitness_tier=tier,
+            )
+        )
+        await s.commit()
+    out_res: dict[str, Any] = {
+        "ok": bool(res.get("ok")),
+        "status": vault_jev_rules.JEV_CAPPED if res.get("status") == "capped" else res.get("status"),
+        "cost_millicents": int(res.get("cost_millicents") or 0),
+    }
+    if res.get("ok"):
+        out_res["lane5"] = res["blob"]["lane5"]
+    elif res.get("detail"):
+        out_res["detail"] = str(res["detail"])[:300]
+    return merged, out_res
+
+
+async def _flags_one(account_id: str, media_id: int,
+                     model: str = "qwen3-vl-30b",
+                     *, force: bool = False) -> dict[str, Any]:
+    """Ask the exposure flags for one item and MERGE them into its existing
+    `ai_fields_json`. Uses Jev visual tagging when a TypeSafe key is configured,
+    falling back to Qwen vision flags otherwise.
     """
     async with get_session() as s:
         item = await s.get(VaultItem, (account_id, media_id))
@@ -1612,13 +1700,55 @@ async def _flags_one(account_id: str, media_id: int,
 
     is_video = item.kind == "video"
     raw = load_json(item.raw_json, {}) or {}
-    want = _FLAGS_VIDEO_FRAMES if is_video else 1
-    got = await vault_frames.collect(account_id, item, raw, want=want)
-    if not got.images:
-        status = _NO_IMAGE_STATUS.get(got.reason, "fetch_failed")
-        await _stamp_flags_failure(account_id, media_id, status)
-        return {"media_id": media_id, "ok": False, "status": status,
-                "detail": got.detail or f"no frames ({status})"}
+    jev_available = await vault_jev.has_key(account_id)
+    if jev_available:
+        prev_ai = load_json(item.ai_fields_json, {}) or {}
+        if not force and vault_jev_rules.ai_read(prev_ai):
+            synced, _ = await _jev_stamp_one(account_id, item, [], force=False)
+            return {
+                "media_id": media_id, "ok": True, "status": "flagged",
+                **{k: synced.get(k) for k in _FLAG_KEYS},
+                "jev_lane5": (synced.get(vault_jev_rules.JEV_KEY) or {}).get("lane5"),
+                "flags_model": vault_jev_flags.MODEL,
+                "cost_millicents": 0,
+            }
+        want_jev = _frames_for_duration(item.duration_seconds) if is_video else 1
+        got = await vault_frames.collect(account_id, item, raw, want=want_jev)
+        if not got.images:
+            status = _NO_IMAGE_STATUS.get(got.reason, "fetch_failed")
+            await _stamp_flags_failure(account_id, media_id, status)
+            return {"media_id": media_id, "ok": False, "status": status,
+                    "detail": got.detail or f"no frames ({status})"}
+        merged, jev_res = await _jev_stamp_one(account_id, item, got.images, force=force)
+        if jev_res is None or jev_res.get("ok"):
+            return {
+                "media_id": media_id, "ok": True, "status": "flagged",
+                **{k: merged.get(k) for k in _FLAG_KEYS},
+                "jev_lane5": (merged.get(vault_jev_rules.JEV_KEY) or {}).get("lane5"),
+                "flags_model": vault_jev_flags.MODEL,
+                "frames": len(got.images),
+                "cost_millicents": int((jev_res or {}).get("cost_millicents") or 0),
+            }
+        if jev_res.get("status") == vault_jev_rules.JEV_CAPPED:
+            budget = await _vision_budget(account_id)
+            return {"media_id": media_id, "ok": False, "status": "capped",
+                    "detail": budget["blocked_reason"] or str(jev_res.get("detail") or "")}
+        if jev_res.get("status") not in vault_jev.KEY_ERROR_KIND:
+            await _stamp_flags_failure(account_id, media_id, str(jev_res.get("status") or "error"),
+                                       str(jev_res.get("detail") or ""))
+            return {"media_id": media_id, "ok": False, "status": str(jev_res.get("status") or "error"),
+                    "detail": str(jev_res.get("detail") or ""),
+                    "cost_millicents": int(jev_res.get("cost_millicents") or 0)}
+        log.warning("vault_jev key unavailable (%s) account=%s; falling back to %s flags",
+                    jev_res.get("status"), account_id, model)
+    else:
+        want = _FLAGS_VIDEO_FRAMES if is_video else 1
+        got = await vault_frames.collect(account_id, item, raw, want=want)
+        if not got.images:
+            status = _NO_IMAGE_STATUS.get(got.reason, "fetch_failed")
+            await _stamp_flags_failure(account_id, media_id, status)
+            return {"media_id": media_id, "ok": False, "status": status,
+                    "detail": got.detail or f"no frames ({status})"}
 
     per_frame: list[dict[str, Any]] = []
     cost = 0
@@ -1742,8 +1872,10 @@ async def _flags_todo(account_id: str, *, force: bool = False,
     lanes actually read, so a describe that ran newest-first and a flags pass
     that ran oldest-first would leave the freshly-described items describable
     but still unusable — the two have to walk the vault the same way."""
+    jev_enabled = await vault_jev.has_key(account_id)
     async with get_session() as s:
-        q = (select(VaultItem.media_id, VaultItem.ai_fields_json)
+        q = (select(VaultItem.media_id, VaultItem.ai_fields_json,
+                    VaultItem.locked_fields_json, VaultItem.explicitness_tier)
              .where(VaultItem.account_id == account_id,
                     VaultItem.removed_at.is_(None),
                     VaultItem.kind.in_(_DESCRIBABLE_KINDS)))
@@ -1754,26 +1886,29 @@ async def _flags_todo(account_id: str, *, force: bool = False,
         )).all()
 
     todo = []
-    for mid, fj in rows:
+    for mid, fj, lj, tier in rows:
         f = load_json(fj, {}) or {}
-        # `flags_known`, not a key-presence test: a row carrying the superseded
-        # boolean shape, or a region the model answered with something outside
-        # the enum, has not really been flagged and must re-run. A row produced
-        # by an OLDER prompt is stale for the same reason — its answers were
-        # given to a different question.
         stale = int(f.get("_flags_v") or 0) < _FLAGS_VERSION
-        if only or force or stale or not vault_ai_brief.flags_known(f):
+        jev_stale = (
+            jev_enabled
+            and not vault_jev_rules.retries_spent(f)
+            and (
+                not vault_jev_rules.ai_read(f)
+                or not vault_jev_flags.row_in_sync(f, lj, tier=tier)
+            )
+        )
+        if only or force or stale or jev_stale or not vault_ai_brief.flags_known(f):
             todo.append(int(mid))
     return todo[:limit] if limit else todo
 
 
-async def _run_flags_all(account_id: str, todo: list[int]) -> None:
+async def _run_flags_all(account_id: str, todo: list[int], *, force: bool = False) -> None:
     """Background flags sweep. Resumable by construction: it only ever visits
     rows that are missing or stale, so a relay restart mid-sweep costs the items
     in flight and nothing else — pressing the button again picks up the rest."""
     try:
         c = await vault_sweep.run(
-            todo, lambda mid: _flags_one(account_id, mid),
+            todo, lambda mid: _flags_one(account_id, mid, force=force),
             concurrency=_FLAGS_CONCURRENCY, gate=_vision_gate,
             into=_flags_progress, key=account_id,
             label=f"flags_all account={account_id}")
@@ -1824,7 +1959,7 @@ async def flags_all(payload: dict = Body(...)) -> dict[str, Any]:
     if only:
         done, failed, cost = 0, 0, 0
         for mid in todo:
-            res = await _flags_one(account_id, mid)
+            res = await _flags_one(account_id, mid, force=True)
             if res.get("ok"):
                 done += 1
                 cost += int(res.get("cost_millicents") or 0)
@@ -1848,7 +1983,7 @@ async def flags_all(payload: dict = Body(...)) -> dict[str, Any]:
                 "candidates": len(todo), "already": True,
                 "prompt_version": _FLAGS_VERSION}
     _flags_running.add(account_id)
-    asyncio.create_task(_run_flags_all(account_id, todo))
+    asyncio.create_task(_run_flags_all(account_id, todo, force=force))
     return {"account_id": account_id, "status": "running",
             "candidates": len(todo), "already": False,
             "prompt_version": _FLAGS_VERSION}
@@ -2523,20 +2658,9 @@ _DESCRIBE_PROMPT_V2 = (
 # IDENTICAL 12-frame runs agree only ~75% with each other. A single describe
 # pass on a long clip is inherently lossy — for `epic` clips, two passes unioned
 # would gain more than any frame-count change.
-_FRAME_LADDER: tuple[tuple[int, int], ...] = (
-    (30, 6),      # < 30s   — one moment; more stills just re-see it
-    (180, 9),     # < 3min
-)
-_FRAME_LADDER_MAX = 12  # >= 3min, and the storyboard ceiling
-
-
-def _frames_for_duration(seconds: int | None) -> int:
-    """How many stills a clip of this length gets (see `_FRAME_LADDER`)."""
-    s = int(seconds or 0)
-    for limit, n in _FRAME_LADDER:
-        if s < limit:
-            return n
-    return _FRAME_LADDER_MAX
+_FRAME_LADDER = vault_ai_vision_decide._FRAME_LADDER
+_FRAME_LADDER_MAX = vault_ai_vision_decide._FRAME_LADDER_MAX
+_frames_for_duration = vault_ai_vision_decide._frames_for_duration
 
 
 # ── Cheap flags pass ────────────────────────────────────────────────
@@ -2571,7 +2695,7 @@ def _frames_for_duration(seconds: int | None) -> int:
 #   1  two booleans, `pussy_covered` / `breasts_covered`
 #   2  three-state enum per region, garment named first
 #   3  in-frame/skin decision tree + sheer-fabric rule + insertion reconcile
-_FLAGS_VERSION = 3
+_FLAGS_VERSION = vault_ai_brief.FLAGS_VERSION
 
 # Canonical in `vault_ai_brief` — `vault_scripts` gates its mass-safe lane on
 # the same tuple, and two copies would drift the moment a flag is added.
@@ -2681,30 +2805,20 @@ _FLAGS_PROMPT = (
 
 
 
-def _parse_describe(text: str) -> dict[str, Any]:
-    m = _re.search(r"\{.*\}", text or "", _re.DOTALL)
-    if not m:
-        return {}
-    try:
-        return json.loads(m.group(0))
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-# Reading what a FAN sent lives in `inbound_describe` — it is a CHAT feature and
-# only ever sat here because the vision primitives did. Those are now `vision`.
-# This module is back to one job: her VAULT.
+_parse_describe = vault_ai_vision_decide._parse_describe
 
 
 async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-30b",
                         prompt_version: str = "v2",
-                        frames: int | None = None) -> dict[str, Any]:
+                        frames: int | None = None,
+                        force_jev: bool = False) -> dict[str, Any]:
     """Describe one item.
 
-    `prompt_version` picks the bake-off variant: "v2" (default — rich structured
-    schema, the one in production) or "v1" (the original one-sentence prompt,
-    ~4× cheaper, kept for bulk passes where only a rough tag is wanted).
-    `frames` overrides the duration ladder; None = `_frames_for_duration`.
+    When TypeSafe Jev is configured and `prompt_version == "v2"`, runs Jev
+    visual tagging first (`vault_jev`), then uses Jev's verified body/act/outfit
+    facts to drive `vault_describe_jev` (clinical selling prose + literal
+    `clothing_items` for photos; Jev-enforced V2 for review photos & videos).
+    Falls back cleanly to standard V2/V1 when TypeSafe is not configured.
     """
     async with get_session() as s:
         item = await s.get(VaultItem, (account_id, media_id))
@@ -2722,24 +2836,43 @@ async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-3
                 .values(describe_status=status, describe_generated_at=datetime.utcnow())
             )
             await s.commit()
-        # `detail` is what the sweep shows the operator as `first_error`. Without
-        # it a whole vault failing on a frame bug reads as "1,777 could not be
-        # described" and nothing else — a failure count with no cause is the same
-        # shape as the missing-provider-key incident this row's status was added
-        # for. `got.detail` carries the exception when `collect` swallowed one.
         return {"media_id": media_id, "ok": False, "status": status,
                 "detail": got.detail or f"no frames ({status})"}
 
-    prompt = _DESCRIBE_PROMPT if str(prompt_version) == "v1" else _DESCRIBE_PROMPT_V2
-    content = [{"type": "text", "text": prompt}]
-    content += [{"type": "image_url", "image_url": {"url": u}} for u in got.images]
+    pv = vault_ai_vision_decide.prompt_variant(prompt_version)
+    prev_ai = load_json(item.ai_fields_json, {}) or {}
+    jev_res: dict[str, Any] | None = None
+    if pv == "v2" and item.kind in vault_jev_rules.JEV_KINDS and await vault_jev.has_key(account_id):
+        if force_jev or not vault_jev_rules.ai_read(prev_ai):
+            prev_ai, jev_res = await _jev_stamp_one(account_id, item, got.images, force=force_jev)
+            if jev_res and jev_res.get("status") == vault_jev_rules.JEV_CAPPED:
+                budget = await _vision_budget(account_id)
+                return {"media_id": media_id, "ok": False, "status": "capped",
+                        "detail": budget["blocked_reason"] or str(jev_res.get("detail") or "")}
 
-    # Try 30b; on refusal/blank escalate ONCE to 235b (never overwrite a good
-    # existing description with a blank).
+    path: str | None = None
+    jev: dict[str, Any] | None = None
+    if pv == "v2":
+        path, jev = vault_describe_jev.route(kind=item.kind, fields=prev_ai)
+
+    images = list(got.images)
+    if jev is not None and path is not None:
+        px = vault_describe_jev.PX.get(path)
+        if px:
+            images = [await asyncio.to_thread(vision.shrink_data_url, u, px) for u in images]
+        prompt = vault_describe_jev.prompt_for(path, jev, _DESCRIBE_PROMPT_V2)
+    else:
+        prompt = _DESCRIBE_PROMPT if pv == "v1" else _DESCRIBE_PROMPT_V2
+
+    content = [{"type": "text", "text": prompt}]
+    content += [{"type": "image_url", "image_url": {"url": u}} for u in images]
+
     result = None
     used_model = model
     data: dict[str, Any] = {}
-    for attempt_model in (model, "qwen3-vl-235b"):
+    had_prose = False
+    cost = 0
+    for attempt_model in vault_ai_vision_decide.chain_from(model):
         try:
             result = await llm_client.chat(
                 model=attempt_model,
@@ -2749,19 +2882,14 @@ async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-3
                 temperature=0.1,
             )
         except LLMCapExceeded as e:
-            # Deliberately leaves describe_status alone: "capped" means try again
-            # later, and stamping a status would make the retry sweep skip it.
-            # `detail` is what an operator reads, both here and in the sweep's
-            # first_error, so it carries the same sentence the pre-flight
-            # refusal does rather than the exception's own developer text.
             budget = await _vision_budget(account_id)
-            return {"media_id": media_id, "ok": False, "status": "capped",
-                    "detail": budget["blocked_reason"] or str(e)}
+            return vault_ai_vision_decide.with_jev(
+                {"media_id": media_id, "ok": False, "status": "capped",
+                 "detail": budget["blocked_reason"] or str(e),
+                 "cost_millicents": cost},
+                jev_res,
+            )
         except LLMError as e:
-            # RECORD the failure. Leaving the status NULL made a failed item
-            # indistinguishable from one never attempted — a missing
-            # DEEPINFRA_API_KEY failed all 327 items of a vault while the UI
-            # reported "done 327/327" and the row stayed blank.
             async with get_session() as s:
                 await s.execute(
                     update(VaultItem)
@@ -2770,17 +2898,33 @@ async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-3
                             describe_generated_at=datetime.utcnow())
                 )
                 await s.commit()
-            return {"media_id": media_id, "ok": False, "status": "error", "detail": str(e)[:300]}
+            return vault_ai_vision_decide.with_jev(
+                {"media_id": media_id, "ok": False, "status": "error",
+                 "detail": str(e)[:300], "cost_millicents": cost},
+                jev_res,
+            )
+        cost += int(result.cost_cents or 0)
         used_model = attempt_model
-        if not vision.is_refusal(result.content):
-            parsed = _parse_describe(result.content)
-            if parsed.get("description") or parsed.get("tags"):
+        text = result.content or ""
+        ok_answer = False
+        if not vision.is_refusal(text):
+            parsed = _parse_describe(text)
+            if jev is not None and path is not None:
+                if vault_describe_jev.answered(path, parsed):
+                    had_prose = bool(str(parsed.get("description") or "").strip())
+                    data = dict(vault_describe_jev.answer(path, parsed, jev))
+                    ok_answer = True
+            elif parsed.get("description") or parsed.get("tags"):
+                had_prose = bool(str(parsed.get("description") or "").strip())
                 data = parsed
-                break
-        if attempt_model == "qwen3-vl-235b":
-            break  # escalation also failed
+                ok_answer = True
+        if jev is not None and vault_ai_vision_decide.blank_frame(text, ok_answer):
+            data = {}
+            break
+        if ok_answer:
+            break
 
-    if not (data.get("description") or data.get("tags")):
+    if not data or (jev is not None and had_prose and not str(data.get("description") or "").strip()):
         async with get_session() as s:
             await s.execute(
                 update(VaultItem)
@@ -2790,87 +2934,36 @@ async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-3
                         describe_generated_at=datetime.utcnow())
             )
             await s.commit()
-        return {"media_id": media_id, "ok": False, "status": "refused",
-                "raw": (result.content if result else "" or "")[:200]}
+        detail = (
+            "every sentence of the description contradicted the Jev reading; prior kept"
+            if data and had_prose else None
+        )
+        return vault_ai_vision_decide.with_jev(
+            {"media_id": media_id, "ok": False, "status": "refused",
+             **({"detail": detail} if detail else {}),
+             "raw": ((result.content if result else "") or "")[:200],
+             "cost_millicents": cost},
+            jev_res,
+        )
 
-    tags = [str(t).lower().strip() for t in (data.get("tags") or []) if str(t).strip()][:12]
-    desc = str(data.get("description") or "")
-    tier = data.get("explicitness")  # sfw|suggestive|explicit|hardcore
-    nsfw = bool(data.get("nsfw")) if data.get("nsfw") is not None else None
-    sellable = bool(data.get("sellable")) if data.get("sellable") is not None else None
-    is_video = item.kind == "video"
-    # Fold the V2 taxonomy into the local search blob too, so a search for
-    # "pulled_aside" or "solo_toy" hits even though those never appear in the
-    # prose. `beats` carries the clip's progression, which is often the only
-    # place a mid-clip act is named at all.
-    v2_terms: list[str] = []
-    for key in ("acts", "body_focus", "toys", "clothing_items", "beats"):
-        v2_terms += [str(x) for x in (data.get(key) or []) if str(x).strip()]
-    for key in ("clothing_state", "penetration", "position", "setting",
-                "camera", "primary_folder"):
-        if data.get(key):
-            v2_terms.append(str(data[key]))
-    search_text = " ".join([desc, *tags, *v2_terms]).lower()
+    if jev is not None and path is not None:
+        data = {**data, vault_describe_jev.DESCRIBE_KEY: vault_describe_jev.meta(path, jev, used_model)}
 
-    # Human edits win: never overwrite an effective field the operator locked.
     locked = set(load_json(item.locked_fields_json, []))
-    # Stamp WHICH variant produced this row: a v1 row is a candidate for a later
-    # v2 re-scan, and without the stamp "already described" is ambiguous.
-    data = {**data, "_prompt_version": ("v1" if str(prompt_version) == "v1" else "v2"),
-            "_frames": len(got.images)}
-
-    # `ai_fields_json` is written whole from `data`, which holds ONLY what the
-    # describe prompt answers — so re-describing an item used to silently drop
-    # everything the OTHER passes had put in the same column:
-    #
-    #   * the exposure flags. A described item came back with no `_flags_v` at
-    #     all, the gated lanes emptied, and the flags pass had to be run again.
-    #   * the dispute corrections. There are TWO override mechanisms and they
-    #     differ: `edit_item` leaves this blob as the model's raw answer and
-    #     wins at READ time through `effective_value` (which is why the fresh
-    #     description below is expected to land here), while `vault_ai_fix`
-    #     writes INTO the blob — its readers, the lanes and `contradictions`,
-    #     go straight to `ai_fields_json` and never call `effective_value`. So
-    #     only the `FIXABLE` half is restored here; carrying the rest would
-    #     overwrite the model's answer with the operator's and erase the
-    #     evidence that a re-run happened at all.
-    #
-    # The flags are a different reading of the SAME image, so they stay valid
-    # across a re-describe. A locked dispute fix outranks model and carried alike.
-    prev = load_json(item.ai_fields_json, {}) or {}
-    for key in (*vault_ai_brief.FLAG_KEYS, *vault_ai_brief.OVER_KEYS.values(),
-                "_flags_v", "_flags_model", "_flags_frames", "_flags_arc"):
-        if key in prev:
-            data[key] = prev[key]
-    for key, val in (load_json(item.operator_overrides_json, {}) or {}).items():
-        if key not in locked or key not in vault_ai_fix.FIXABLE:
-            continue
-        if val is None:
-            data.pop(key, None)
-        else:
-            data[key] = val
-    vals: dict[str, Any] = {
-        "describe_status": "described",
-        "describe_model": used_model,
-        "describe_call_id": result.call_id if result else None,
-        "describe_generated_at": datetime.utcnow(),
-        "ai_fields_json": json.dumps(data, ensure_ascii=False, default=str),
-        "frames_sampled": len(got.images) if is_video else None,
-    }
-    if "tip_vault_flag" not in locked:
-        vals["tip_vault_flag"] = sellable
-    if "tags" not in locked:
-        vals["tags"] = json.dumps(tags)
-    if "explicitness_tier" not in locked:
-        vals["explicitness_tier"] = str(tier) if tier else None
-    if "description" not in locked:
-        if is_video:
-            vals["video_description"] = desc
-        else:
-            vals["description"] = desc
-    if "search_text" not in locked:
-        vals["search_text"] = search_text
-
+    vals = vault_ai_vision_decide.build_describe_update(
+        item.kind == "video",
+        data,
+        prev_ai=prev_ai,
+        locked=locked,
+        overrides=load_json(item.operator_overrides_json, {}) or {},
+        used_model=used_model,
+        n_frames=len(got.images),
+        pv=pv,
+        fixable=vault_ai_fix.FIXABLE,
+        call_id=result.call_id if result else None,
+        now=datetime.utcnow(),
+        had_prose=had_prose,
+    )
     async with get_session() as s:
         await s.execute(
             update(VaultItem)
@@ -2878,15 +2971,24 @@ async def _describe_one(account_id: str, media_id: int, model: str = "qwen3-vl-3
             .values(**vals)
         )
         await s.commit()
-    return {
-        "media_id": media_id, "ok": True, "status": "described",
-        "description": desc, "tags": tags,
-        "explicitness_tier": str(tier) if tier else None,
-        "nsfw": nsfw, "sellable": sellable,
-        "describe_model": used_model,
-        "cost_millicents": result.cost_cents if result else 0,
-        "images_sent": len(got.images),
-    }
+
+    ans = vault_ai_vision_decide.describe_answer(data)
+    written_ai = load_json(vals.get("ai_fields_json"), {}) or {}
+    return vault_ai_vision_decide.with_jev(
+        {
+            "media_id": media_id,
+            "ok": True,
+            "status": "described",
+            **ans,
+            "clothing_items": list(written_ai.get("clothing_items") or []),
+            "describe_path": path if jev is not None else pv,
+            "flags_synced": written_ai.get("_flags_model") == vault_jev_flags.MODEL,
+            "describe_model": used_model,
+            "cost_millicents": cost,
+            "images_sent": len(got.images),
+        },
+        jev_res,
+    )
 
 
 @router.post("/admin/vault-ai/describe")
@@ -2916,7 +3018,7 @@ async def describe_one(payload: dict = Body(...)) -> dict[str, Any]:
     # Flag it in the same breath, exactly as the sweep does. Describing ONE item
     # from the UI otherwise left it as the only row in the vault the gated lanes
     # could not read, and nothing on screen said so.
-    if res.get("ok"):
+    if res.get("ok") and not res.get("flags_synced"):
         try:
             await _flags_one(account_id, media_id)
         except Exception:  # noqa: BLE001
@@ -3011,64 +3113,27 @@ async def _run_describe_all(account_id: str, force: bool,
       force=True            — everything, regardless.
     """
     try:
+        mode: vault_ai_vision_decide.DescribeMode = (
+            "force" if force else "restage" if restage else "undescribed"
+        )
+        pv = vault_ai_vision_decide.prompt_variant(prompt_version)
+        jev_enabled = await vault_jev.has_key(account_id)
         async with get_session() as s:
-            stmt = select(VaultItem.media_id).where(
-                VaultItem.account_id == account_id, VaultItem.removed_at.is_(None),
-                VaultItem.kind.in_(_DESCRIBABLE_KINDS),
+            stmt = (
+                select(VaultItem.media_id)
+                .where(vault_ai_vision_decide.describe_selection(
+                    account_id, mode, pv, jev_enabled=jev_enabled))
+                .order_by(VaultItem.created_at.desc(), VaultItem.media_id.desc())
             )
-            if force:
-                pass
-            elif restage:
-                # `_prompt_version` is stamped into ai_fields_json by _describe_one.
-                # A row that predates the stamp has no marker at all, so it counts
-                # as stale and gets re-scanned.
-                stmt = stmt.where(
-                    (VaultItem.describe_status != "described")
-                    | (VaultItem.describe_status.is_(None))
-                    | (VaultItem.ai_fields_json.is_(None))
-                    | (~VaultItem.ai_fields_json.like(
-                        f'%"_prompt_version": "{prompt_version}"%'))
-                )
-            else:
-                # Everything not already described — INCLUDING blocked_drm, with
-                # no cool-off. `_DRM_RETRY_AFTER` exists so the RECURRING 6h
-                # `describe_media` sweep stops re-paying a poster-fetch on a clip
-                # OF cannot render; it still applies there. It has no business
-                # here. This is a button a person pressed, having just read the
-                # count on it, and the one thing it must do is attempt what that
-                # count promised. Honouring the cooldown made it silently skip
-                # 1,777 of the 1,777 items it offered to describe — the operator
-                # clicks, watches nothing happen, and has no way to find out why.
-                # A wasted fetch is cheaper than a control nobody can trust.
-                stmt = stmt.where(VaultItem.describe_status.isnot("described"))
-            # NEWEST first, on OF's own `createdAt`. This sweep has no limit, so
-            # in principle order only decides what finishes early — except it
-            # can end early for two reasons that make it decide what happens at
-            # all: the account's cap trips (`capped` breaks the chunk loop) or
-            # the relay restarts mid-sweep. Both truncate the tail, and the tail
-            # should be the 2018 uploads, not this week's shoot. Same order as
-            # the 6h drip and `_flags_todo` so a vault is covered the same way
-            # whichever one gets to it.
-            stmt = stmt.order_by(VaultItem.created_at.desc(),
-                                 VaultItem.media_id.desc())
             ids = [r[0] for r in (await s.execute(stmt)).all()]
 
         async def _describe_and_flag(mid: int) -> dict[str, Any]:
             res = await _describe_one(account_id, mid, model=model,
                                       prompt_version=prompt_version)
-            # Flag it in the same breath. "Described" used to mean prose plus
-            # `clothing_state` and nothing about what is actually on show, so a
-            # freshly-described vault had no flags at all and every gated lane
-            # was empty until someone remembered a second button. The flags pass
-            # is ~3s and ~$0.00002 against describe's ~16s and ~$0.0086 — a fifth
-            # of a percent — so making it conditional bought nothing but a way to
-            # forget it.
-            if res.get("ok"):
+            if res.get("ok") and not res.get("flags_synced"):
                 try:
                     await _flags_one(account_id, mid)
                 except Exception:  # noqa: BLE001
-                    # Never let the cheap pass take down the expensive one: the
-                    # description is already written and worth keeping.
                     log.exception("flags after describe failed media=%s", mid)
             return res
 
@@ -3076,6 +3141,12 @@ async def _run_describe_all(account_id: str, force: bool,
             ids, _describe_and_flag, concurrency=_DESCRIBE_CONCURRENCY,
             gate=_vision_gate, into=_describe_progress, key=account_id,
             label=f"describe_all account={account_id}")
+        if c.done > c.failed:
+            try:
+                from automations import vault_meaning
+                vault_meaning.maybe_refresh_bg(account_id)
+            except Exception:  # noqa: BLE001
+                log.debug("vault_meaning bg refresh trigger skipped", exc_info=True)
         try:
             q = await vault_ai_fix.review_queue(account_id, limit=1,
                                                 version=_FLAGS_VERSION,
@@ -3148,21 +3219,23 @@ async def describe_all_plan(
     """What each sweep mode WOULD do, so the UI can show real counts (and a cost
     estimate) before the operator commits to a re-scan of the whole vault."""
     assert_account_owned(account_id)
-    pv = "v1" if str(prompt_version) == "v1" else "v2"
+    pv = vault_ai_vision_decide.prompt_variant(prompt_version)
+    jev_enabled = await vault_jev.has_key(account_id)
     async with get_session() as s:
-        live = select(VaultItem).where(VaultItem.account_id == account_id,
-                                       VaultItem.removed_at.is_(None),
-                                       VaultItem.kind.in_(_DESCRIBABLE_KINDS))
-        total = await s.scalar(
-            select(func.count()).select_from(live.subquery()))
+        total = await s.scalar(select(func.count()).select_from(
+            select(VaultItem.media_id).where(
+                vault_ai_vision_decide.describe_selection(
+                    account_id, "force", pv, jev_enabled=jev_enabled)
+            ).subquery()))
         undescribed = await s.scalar(select(func.count()).select_from(
-            live.where(VaultItem.describe_status.isnot("described")).subquery()))
+            select(VaultItem.media_id).where(
+                vault_ai_vision_decide.describe_selection(
+                    account_id, "undescribed", pv, jev_enabled=jev_enabled)
+            ).subquery()))
         stale = await s.scalar(select(func.count()).select_from(
-            live.where(
-                (VaultItem.describe_status != "described")
-                | (VaultItem.describe_status.is_(None))
-                | (VaultItem.ai_fields_json.is_(None))
-                | (~VaultItem.ai_fields_json.like(f'%"_prompt_version": "{pv}"%'))
+            select(VaultItem.media_id).where(
+                vault_ai_vision_decide.describe_selection(
+                    account_id, "restage", pv, jev_enabled=jev_enabled)
             ).subquery()))
     # Carried so the button can go grey BEFORE it is pressed, with the reason
     # already on it. The POST refuses over the cap either way, but a disabled

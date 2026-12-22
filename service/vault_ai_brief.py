@@ -107,6 +107,15 @@ VIS_REGIONS: tuple[str, ...] = ("vulva_vis", "breasts_vis", "anus_vis")
 # rescued the $50 tier from the `fully_nude` mislabels.
 FLAG_KEYS: tuple[str, ...] = ("underwear_visible", *VIS_REGIONS)
 
+FLAGS_VERSION = 3
+
+_CLOTHING_FOR = {
+    (False, False): "lingerie_on",
+    (True, False): "pulled_down",
+    (False, True): "pulled_aside",
+    (True, True): "partially_off",
+}
+
 # What the model NAMED over each region ("white tank top", "her right hand"),
 # absent when there was nothing to name. The flags pass asks for these before
 # it asks for a state, because naming a garment is a far easier question than
