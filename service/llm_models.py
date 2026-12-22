@@ -272,7 +272,7 @@ MODELS: dict[str, LLMModel] = {
             repetition_penalty=1.03,
             presence_penalty=0.05,
             max_tokens=140,
-            stop=["</p>", "\n<p>", "\n<br"],
+            stop=["</p>", "\n<p>", "\n<br", "\nFAN:"],
         ),
         fallback_models=("glm-5.3-flash", "deepseek-v4-flash"),
         timeout_s=25.0,

@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import asyncio
 import hashlib
+import html
 import logging
 import os
 import re
@@ -106,17 +107,27 @@ _provider_unhealthy_until: dict[str, float] = {}
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 # Strip a ```json … ``` (or bare ```) fence some models wrap JSON output in.
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
-# Scraped-HTML fine-tune leaks (<p>, </p>, <br/>, etc.) in plain chat replies.
-# Scoped to real HTML tag names so `<3` and `>>OFFER` are never touched.
-_HTML_BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br)\b[^>]*>", re.IGNORECASE)
-_HTML_INLINE_TAG_RE = re.compile(
-    r"</?(?:span|b|i|em|strong|u|a|font|small|big)\b[^>]*>", re.IGNORECASE
+# Scraped-HTML fine-tune leaks (<p>, </p>, <br/>, <>, etc.) in plain chat replies.
+# Scoped to real HTML tag names + bare <> / </> so `<3` and `>>OFFER` stay untouched.
+_HTML_BLOCK_TAG_RE = re.compile(
+    r"</?(?:p|div|br|li|ul|ol|hr|h[1-6]|blockquote|tr|td|th)\b[^>]*>|</?\s*>",
+    re.IGNORECASE,
 )
-_HTML_ENTITY_MAP = {
-    "&nbsp;": " ", "&amp;": "&", "&quot;": '"',
-    "&#39;": "'", "&#x27;": "'", "&apos;": "'",
-}
-_HTML_ENTITY_RE = re.compile(r"&(?:nbsp|amp|quot|apos|#39|#x27);", re.IGNORECASE)
+_HTML_INLINE_TAG_RE = re.compile(
+    r"</?(?:span|b|i|em|strong|u|s|a|font|small|big|mark|code|pre|sub|sup)\b[^>]*>",
+    re.IGNORECASE,
+)
+_HTML_TRAILING_SHARD_RE = re.compile(
+    r"</?(?:p|div|br|span|strong|em)\s*$", re.IGNORECASE
+)
+_HTML_LEADING_SHARD_RE = re.compile(
+    r"^[ \t]*/?(?:p|div|br|span|strong|em)>[ \t]*", re.IGNORECASE | re.MULTILINE
+)
+_PIPE_BREAK_RE = re.compile(r"[ \t]+\|[ \t]+")
+_SEMI_BREAK_RE = re.compile(r";[ \t]+(?![)DPp3(-])")
+_FAKE_FAN_TURN_RE = re.compile(r"(?im)\n[ \t]*(?:fan|user|him)[ \t]*:")
+_LEAD_SPEAKER_RE = re.compile(r"(?i)^(?:you|assistant|creator|model|bot)[ \t]*:[ \t]*")
+_LEAD_STRAY_PUNCT_RE = re.compile(r"^[,;]+[ \t]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _SENT_END_RE = re.compile(r"[.!?…](?=\s|$)")
 
@@ -478,16 +489,36 @@ def _clean_content(text: str) -> str:
 
 
 def _clean_chat_text(text: str, *, finish_reason: str | None = None) -> str:
-    """Strip leaked HTML tags/entities and mid-word max_tokens cutoffs from plain
-    chat replies (never called on response_format=json_object)."""
+    """Sanitize plain chat replies (never called on response_format=json_object):
+    decode entities, turn HTML/angle/pipe/semicolon breaks into newlines, strip
+    fake multi-turn speaker leaks and stray leading commas, and trim mid-word
+    max_tokens cutoffs. Preserves `<3`, `;)`, `>>OFFER`, `SELL: yes`, `STICKER:`."""
     if not text:
         return text
-    if "<" in text:
+    if "&" in text:
+        text = html.unescape(text).replace("\xa0", " ")
+    # Drop hallucinated fan continuations (`\nFAN: ...`) before any other pass.
+    m_fan = _FAKE_FAN_TURN_RE.search(text)
+    if m_fan:
+        text = text[:m_fan.start()]
+    text = _LEAD_SPEAKER_RE.sub("", text.strip())
+    if "<" in text or ">" in text:
         text = _HTML_BLOCK_TAG_RE.sub("\n", text)
         text = _HTML_INLINE_TAG_RE.sub("", text)
-    if "&" in text:
-        text = _HTML_ENTITY_RE.sub(lambda m: _HTML_ENTITY_MAP[m.group(0).lower()], text)
+        text = _HTML_TRAILING_SHARD_RE.sub("", text)
+        text = _HTML_LEADING_SHARD_RE.sub("", text)
+    if "|" in text:
+        text = _PIPE_BREAK_RE.sub("\n", text)
+    if ";" in text:
+        text = _SEMI_BREAK_RE.sub("\n", text)
     lines = [ln.strip() for ln in text.splitlines()]
+    text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
+    if len(text) >= 2:
+        if text[0] == '"' and text[-1] == '"' and text.count('"') == 2:
+            text = text[1:-1].strip()
+        elif text[0] == "“" and text[-1] == "”" and text.count("“") == 1 and text.count("”") == 1:
+            text = text[1:-1].strip()
+    lines = [_LEAD_STRAY_PUNCT_RE.sub("", ln.strip()).strip() for ln in text.splitlines()]
     text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
     if finish_reason == "length" and text:
         non_empty = [ln for ln in text.splitlines() if ln.strip()]

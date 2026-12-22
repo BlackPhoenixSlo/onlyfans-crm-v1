@@ -187,12 +187,31 @@ _EMOJI_RE = re.compile(_EMOJI)
 _TRAIL_EMOJI_RE = re.compile(_EMOJI + r"\s*$")
 _DASH_RE = re.compile(r"\s*[—–]\s*|\s*--\s*|\s+-\s+")  # em/en dash, --, spaced hyphen
 _DASH_CLEAN_RE = re.compile(r"\s*[—–]\s*")     # any residual em/en dash → ", "
+# Hard line-break delimiters that must ALWAYS split bubbles (both style and
+# non-style modes): scraped HTML block tags, bare `<>`/`</> `, pipes, and
+# non-emote semicolons. Preserves `<3`, `;)`, and `>>OFFER`.
+_HARD_BREAK_RE = re.compile(
+    r"</?(?:p|div|br)\b[^>]*>|</?\s*>|[ \t]+\|[ \t]+|;[ \t]+(?![)DPp3(-])",
+    re.IGNORECASE,
+)
+_INLINE_HTML_RE = re.compile(r"</?(?:span|b|i|em|strong|u|a)\b[^>]*>", re.IGNORECASE)
+_LEAD_COMMA_RE = re.compile(r"^[,;]+\s*")
+
+
+def _normalize_hard_breaks(text: str) -> str:
+    if not text:
+        return ""
+    if any(ch in text for ch in "<>|;"):
+        text = _HARD_BREAK_RE.sub("\n", text)
+        if "<" in text:
+            text = _INLINE_HTML_RE.sub("", text)
+    return "\n".join(_LEAD_COMMA_RE.sub("", ln.strip()) for ln in text.splitlines()).strip()
 
 
 def _strip_dash(s: str) -> str:
     """An em/en dash never belongs in a casual text (it's a dead LLM tell). Any
     that survives a split is replaced with a comma so no bubble ever shows one."""
-    return _DASH_CLEAN_RE.sub(", ", s).strip().rstrip(",").strip()
+    return _LEAD_COMMA_RE.sub("", _DASH_CLEAN_RE.sub(", ", s).strip()).rstrip(",").strip()
 
 
 # Real texters break a thought into separate sends: a leading reaction, then the
@@ -289,9 +308,9 @@ def _casual_join(parts: list[str]) -> str:
     """Glue bubbles back into ONE casual line: a space after terminal punctuation
     (so '...bbq? bold claim' not '...bbq?, bold claim'), a comma between plain
     clauses (so a trailing vocative reads 'how old are you, jack')."""
-    out = (parts[0] or "").strip()
+    out = _LEAD_COMMA_RE.sub("", (parts[0] or "").strip())
     for p in parts[1:]:
-        p = (p or "").strip()
+        p = _LEAD_COMMA_RE.sub("", (p or "").strip())
         if not p:
             continue
         sep = " " if out.rstrip().endswith(("?", "!", ".", "…")) else ", "
@@ -444,7 +463,7 @@ def split_for_bubbles(text: str, max_bubbles: int = 2, rng=None,
     stable — the same draft re-run after a retry bubbles the same way.
     """
     _rng = rng if rng is not None else random
-    text = text.strip()
+    text = _normalize_hard_breaks(text)
     # ── ONE BUBBLE, whatever the reply weighs. The caller sets this when she is
     # answering after a real silence: measured against the same accounts' human
     # chatters, a human returns single-bubble ~64% of the time at EVERY gap length
