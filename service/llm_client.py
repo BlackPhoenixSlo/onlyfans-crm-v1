@@ -106,6 +106,19 @@ _provider_unhealthy_until: dict[str, float] = {}
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 # Strip a ```json … ``` (or bare ```) fence some models wrap JSON output in.
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+# Scraped-HTML fine-tune leaks (<p>, </p>, <br/>, etc.) in plain chat replies.
+# Scoped to real HTML tag names so `<3` and `>>OFFER` are never touched.
+_HTML_BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br)\b[^>]*>", re.IGNORECASE)
+_HTML_INLINE_TAG_RE = re.compile(
+    r"</?(?:span|b|i|em|strong|u|a|font|small|big)\b[^>]*>", re.IGNORECASE
+)
+_HTML_ENTITY_MAP = {
+    "&nbsp;": " ", "&amp;": "&", "&quot;": '"',
+    "&#39;": "'", "&#x27;": "'", "&apos;": "'",
+}
+_HTML_ENTITY_RE = re.compile(r"&(?:nbsp|amp|quot|apos|#39|#x27);", re.IGNORECASE)
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+_SENT_END_RE = re.compile(r"[.!?…](?=\s|$)")
 
 
 # ── Errors (fail-fast, distinct types so callers can branch) ─────────────
@@ -461,6 +474,29 @@ def _clean_content(text: str) -> str:
     text = _THINK_RE.sub("", text).strip()
     if text.startswith("```"):
         text = _FENCE_RE.sub("", text).strip()
+    return text
+
+
+def _clean_chat_text(text: str, *, finish_reason: str | None = None) -> str:
+    """Strip leaked HTML tags/entities and mid-word max_tokens cutoffs from plain
+    chat replies (never called on response_format=json_object)."""
+    if not text:
+        return text
+    if "<" in text:
+        text = _HTML_BLOCK_TAG_RE.sub("\n", text)
+        text = _HTML_INLINE_TAG_RE.sub("", text)
+    if "&" in text:
+        text = _HTML_ENTITY_RE.sub(lambda m: _HTML_ENTITY_MAP[m.group(0).lower()], text)
+    lines = [ln.strip() for ln in text.splitlines()]
+    text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
+    if finish_reason == "length" and text:
+        non_empty = [ln for ln in text.splitlines() if ln.strip()]
+        if len(non_empty) > 1 and not non_empty[-1].endswith((".", "!", "?", "…")):
+            text = "\n".join(non_empty[:-1]).strip()
+        elif not text.endswith((".", "!", "?", "…")):
+            ends = [m.end() for m in _SENT_END_RE.finditer(text)]
+            if ends and ends[-1] >= 15:
+                text = text[:ends[-1]].strip()
     return text
 
 
@@ -973,6 +1009,8 @@ async def _chat_once(
     raw_content = message.get("content") or ""
     reasoning_content = message.get("reasoning_content")  # DeepSeek thinking
     content = _clean_content(raw_content)
+    if response_format is None:
+        content = _clean_chat_text(content, finish_reason=choice.get("finish_reason"))
 
     usage = data.get("usage") or {}
     tokens_in = usage.get("prompt_tokens")
