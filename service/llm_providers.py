@@ -45,6 +45,7 @@ PROVIDERS: dict[str, LLMProvider] = {
     # caller that trusts the status code sees a successful request with no
     # choices rather than a routing error. Probed 2026-08-27.
     "zai": LLMProvider("zai", "https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),
+    "typesafe": LLMProvider("typesafe", "https://api.typesafe.ai", "TYPESAFE_API_KEY"),
 }
 
 

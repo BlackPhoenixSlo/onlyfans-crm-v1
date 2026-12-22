@@ -196,6 +196,9 @@ export interface AiChatterConfig {
   sell_nearest?: "off" | "plain" | "note";
   /** Honor fan's asked piece count ("4 pics", "bundle of 3", "2 vids"). */
   sell_count?: boolean;
+  /** Use Jev (jev-1.14.0 via TypeSafe) to detect implied content/image/buy asks. */
+  jev_ask_enabled?: boolean;
+  jev_ask_threshold?: number;
   /** Hard takeover: once a fan is in an active sale, the seller drives his thread
    *  regardless of the base chatter mode (bypasses backup-SLA + closer-skip), then
    *  hands back via the cooldown. Inert unless the gate is on. */

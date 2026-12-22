@@ -104,7 +104,7 @@ from sqlalchemy import select
 from db.engine import get_session
 from db.models import Fan, LadderState
 
-from . import _customs, _language, _sell_signal, upsell
+from . import _customs, _jev_ask, _language, _sell_signal, upsell
 
 if TYPE_CHECKING:                    # runtime import is lazy — see `may_sell`
     from . import pack_sender
@@ -230,16 +230,13 @@ class Turn:
     # It is also the `via=` on every line this turn logs, and what tells `qualify`
     # his one-word answer is substantive. Defaults None: today's verdict.
     wide_ask: str | None = None
+    jev_ask: str | None = None
 
 
 def _via(turn: Turn) -> str:
-    """` via=price|affirmation` for a turn a widened reader armed, "" otherwise.
-
-    Every line this lane writes about such a turn carries it, so one grep answers
-    both halves of the open question about those readers: how often they fire, and
-    what happened next. A refusal that looked like any other refusal would leave
-    their precision unmeasurable, which is the only reason they ship arm-first."""
-    return f" via={turn.wide_ask}" if turn.wide_ask else ""
+    """` via=price|affirmation|jev:...` for a turn a widened or Jev reader armed."""
+    tag = turn.wide_ask or turn.jev_ask
+    return f" via={tag}" if tag else ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -417,7 +414,8 @@ class SellLane:
         decided it (see the field), so this is the stamp, not a second derivation."""
         return (_language.is_content_ask(turn.text, turn.lang)
                 or bool(turn.model_says_ask)
-                or bool(turn.wide_ask))
+                or bool(turn.wide_ask)
+                or bool(turn.jev_ask))
 
     def wide_ask(self, text: str | None, our_last: str | None, *,
                  lang: str = "en", fan_id: int = 0) -> str | None:
@@ -446,6 +444,23 @@ class SellLane:
         return _sell_signal.wide_ask(
             text, our_last, lang=lang, seed=f"{self.account_id}:{fan_id}",
             tease_rate=_sell_signal.clamp_rate(self.cfg.get("tease_sell_rate")))
+
+    async def jev_ask(self, fan_id: int, text: str | None, history=None, *,
+                      at: datetime | None = None,
+                      already_ask: bool = False,
+                      pending_offer: str | None = None) -> str | None:
+        """Jev (`jev-1.14.0`) buy/image-ask check. Runs only when enabled, the lane
+        is armed, and cheaper regex/wide_ask detectors did not already fire."""
+        if already_ask or not (self.on and self.cfg.get("jev_ask_enabled")):
+            return None
+        if not (text or "").strip():
+            return None
+        threshold = float(self.cfg.get("jev_ask_threshold") or _jev_ask.DEFAULT_THRESHOLD)
+        res = await _jev_ask.check(
+            self.account_id, fan_id, text, history,
+            at=at, pending_offer=pending_offer, threshold=threshold,
+        )
+        return f"jev:{res.via}" if res.hit and res.via else None
 
     @property
     def stats(self) -> dict:
@@ -628,7 +643,7 @@ class SellLane:
             # skip every one of them. Here the bar is satisfied and the rest of the
             # gate still runs — which the "provenance never lifts a brake" case
             # pins, because the first draft of this DID skip the burst cap.
-            inbound_qualifies=bool(turn.wide_ask),
+            inbound_qualifies=bool(turn.wide_ask or turn.jev_ask),
         ), now)
         if not ok and pull and why in _PULL_LIFTS:
             log.info("sell_lane explicit-ask lifts %s engine=%s account=%s fan=%s",

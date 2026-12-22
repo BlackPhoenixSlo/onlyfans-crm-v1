@@ -179,6 +179,7 @@ _FLOAT_KNOBS = {
     # than one thought arriving in bubbles.
     "rhythm_stepout_break_gap_s": (0.0, 3600.0),
     "vault_meaning_min_score": (0.0, 0.95),
+    "jev_ask_threshold": (0.50, 0.95),
 }
 _MODES = ("backup", "always")
 # Where her sleep window comes from with no explicit override — the house night, or
@@ -596,6 +597,8 @@ def _validate_cfg(cfg: dict) -> dict:
         out["sell_nearest"] = _sn
     if "sell_count" in cfg:
         out["sell_count"] = truthy(cfg["sell_count"])
+    if "jev_ask_enabled" in cfg:
+        out["jev_ask_enabled"] = truthy(cfg["jev_ask_enabled"])
     # The ask/vault price ladder (operator ruling 2026-08-12), default ON.
     #
     # 🚨 It shipped WITHOUT this line and the commit message claimed "false

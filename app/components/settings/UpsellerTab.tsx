@@ -477,6 +477,21 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
             </span>
           </label>
 
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input type="checkbox" className="mt-0.5"
+              checked={!!cfg.jev_ask_enabled}
+              disabled={!cfg.pack_on_ask_enabled}
+              onChange={(e) => set({ jev_ask_enabled: e.target.checked })} />
+            <span className="text-sm">
+              <span className="font-medium">Jev image/buy ask check (jev-1.14.0)</span>
+              <span className="block max-md:hidden text-fg-dim text-xs">
+                Runs TypeSafe Jev on messages that didn&apos;t match basic ask keywords —
+                catches hints, vague content asks, price asks, and offer acceptances and
+                routes them straight into the vault PPV sender.
+              </span>
+            </span>
+          </label>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
             <label className="space-y-1">
               <div className="text-fg-dim text-xs">Photo PPV bundle mode</div>

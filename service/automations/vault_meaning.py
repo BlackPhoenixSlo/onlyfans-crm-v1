@@ -415,6 +415,7 @@ async def _load_live_pieces(account_id: str) -> tuple[list[tuple[PieceMeta, str]
             ).where(
                 VaultItem.account_id == aid,
                 VaultItem.removed_at.is_(None),
+                VaultItem.describe_status == "described",
             )
         )).all()
         folders = (await s.execute(

@@ -1139,6 +1139,8 @@ _DEFAULTS: dict = {
     "sell_bundle_max_photos": 5,
     "sell_nearest": "note",
     "sell_count": False,
+    "jev_ask_enabled": False,
+    "jev_ask_threshold": 0.65,
 }
 
 
@@ -5256,7 +5258,8 @@ def _recent_realized_raw(rst: RhythmState | None) -> list[dict]:
 # is LADDER-scoped (ladder_state.offers_paused_until / status) and nothing else.
 
 def _sell_turn(c: "_Cand", lang: str, *, model_says_ask: bool = False,
-               wide_ask: str | None = None) -> sell_lane.Turn:
+               wide_ask: str | None = None,
+               jev_ask: str | None = None) -> sell_lane.Turn:
     """His side of this turn, as the seller reads it. One place, so the closer and
     the seam can never disagree about which message (or which language) is being
     judged — nor about whether the MODEL also read an ask in it (`_sell_signal`),
@@ -5267,7 +5270,8 @@ def _sell_turn(c: "_Cand", lang: str, *, model_says_ask: bool = False,
     return sell_lane.Turn(text=c.last_body, at=c.last_in_at,
                           our_last_at=c.last_out_at,
                           fan_spoke_last=(c.last_dir == "in"), lang=lang,
-                          model_says_ask=model_says_ask, wide_ask=wide_ask)
+                          model_says_ask=model_says_ask, wide_ask=wide_ask,
+                          jev_ask=jev_ask)
 
 
 async def _load_ladders(account_id: str, fan_ids) -> dict[int, LadderState]:
@@ -8652,7 +8656,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _wide = lane.wide_ask(c.last_in_text,
                                   _sell_signal.last_outbound(c.messages),
                                   lang=fan_lang, fan_id=fan_id)
+            _jev = None
             vault_ask = _language.is_content_ask(c.last_body, fan_lang) or bool(_wide)
+            if not vault_ask and not seller_off:
+                _jev = await lane.jev_ask(fan_id, c.last_in_text, c.messages,
+                                          at=c.last_in_at)
+                if _jev:
+                    vault_ask = True
             # Lean-in pivot: he's getting physical/horny (ESCALATION) with something
             # to sell and HAS chatted a bit — ride it as an offer instead of teasing
             # again. An explicit content-ask already owns the pivot, so don't
@@ -9278,7 +9288,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # however plainly `vault_ask` said yes out here.
                     fan_id, _sell_turn(c, fan_lang,
                                        model_says_ask=signal_on and _model_ask,
-                                       wide_ask=_wide),
+                                       wide_ask=_wide, jev_ask=_jev),
                     fan=f,
                     blocked=seller_off,
                     counters=sell_lane.AskCounters(

@@ -2027,10 +2027,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # A sale REPLACES this turn's reply, and COUNTS as one: `sent` is what
             # `max_replies` bounds, so a sale that skipped it would let a run ship
             # its whole reply budget plus an unbounded number of priced PPVs.
+            _jev_via = (
+                None if _language.is_content_ask(c.last_body, fan_lang)
+                else await lane.jev_ask(fan_id, c.last_body, c.messages, at=c.last_in_at)
+            )
             if await lane.sell(client, fan_id,
                                sell_lane.Turn(text=c.last_body, at=c.last_in_at,
                                               our_last_at=c.last_out_at,
-                                              lang=fan_lang),
+                                              lang=fan_lang,
+                                              jev_ask=_jev_via),
                                fan=f, dry_run=dry_run):
                 sent += 1
                 sent_ok = True   # a priced send IS a send — lease + state as one

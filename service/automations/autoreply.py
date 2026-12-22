@@ -162,7 +162,8 @@ async def _load_config(account_id: str) -> dict | None:
 
 def _sell_turn(last_in: str, at: datetime | None, lang: str, *,
                model_says_ask: bool = False,
-               wide_ask: str | None = None) -> sell_lane.Turn:
+               wide_ask: str | None = None,
+               jev_ask: str | None = None) -> sell_lane.Turn:
     """His side of this turn, as the seller reads it.
 
     ONE place, because `run` now has TWO sale moments — the regex one before the
@@ -176,7 +177,8 @@ def _sell_turn(last_in: str, at: datetime | None, lang: str, *,
     (`our_last_at` staying unset is also why the widened readers key on the TEXT of
     our last message and never on its age — see `_sell_signal`.)"""
     return sell_lane.Turn(text=last_in, at=at, lang=lang,
-                          model_says_ask=model_says_ask, wide_ask=wide_ask)
+                          model_says_ask=model_says_ask, wide_ask=wide_ask,
+                          jev_ask=jev_ask)
 
 
 def _in_quiet_hours(cfg: dict, now: datetime) -> bool:
@@ -712,7 +714,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _wide = (None if ai_chatter_owns else
                      lane.wide_ask(last_in, _sell_signal.last_outbound(history),
                                    lang=fan_lang, fan_id=fid))
+            _jev = None
             vault_ask = content_ask or bool(_wide)
+            if not ai_chatter_owns and not vault_ask:
+                _jev = await lane.jev_ask(fid, last_in, history, at=inbound_at)
+                if _jev:
+                    vault_ask = True
 
             if client is None:
                 try:
@@ -737,7 +744,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # one run ship its whole reply budget plus unbounded priced PPVs.
             if vault_ask and await lane.sell(
                     client, fid, _sell_turn(last_in, inbound_at, fan_lang,
-                                            wide_ask=_wide),
+                                            wide_ask=_wide, jev_ask=_jev),
                     fan=f, dry_run=dry_run):
                 sent += 1
                 sent_ok = True   # a priced send IS a send: keep the lease to TTL

@@ -138,6 +138,7 @@ describe("answering a content-ask", () => {
       name: /Answer with the content, not a sentence/i,
     }));
     await user.click(screen.getByRole("checkbox", { name: /Semantic vault matching/i }));
+    await user.click(screen.getByRole("checkbox", { name: /Jev image\/buy ask check/i }));
     await user.selectOptions(screen.getByRole("combobox", { name: /Photo PPV bundle mode/i }), "fill");
     await user.selectOptions(screen.getByRole("combobox", { name: /Nearest match on miss/i }), "plain");
     await user.click(screen.getByRole("checkbox", { name: /Honor asked count/i }));
@@ -145,6 +146,7 @@ describe("answering a content-ask", () => {
     await user.click(inFlowSave());
     const body = relayPut.mock.calls.at(-1)?.[1] as { config: Record<string, unknown> };
     expect(body.config.vault_meaning_enabled).toBe(true);
+    expect(body.config.jev_ask_enabled).toBe(true);
     expect(body.config.sell_bundle).toBe("fill");
     expect(body.config.sell_nearest).toBe("plain");
     expect(body.config.sell_count).toBe(true);
