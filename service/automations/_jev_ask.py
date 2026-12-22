@@ -85,6 +85,26 @@ _CACHE_TTL_S = 1800.0
 _WARN_COOLDOWN_S = 300.0
 _THREAD_MAX = 10
 
+_HINT_LABELS: dict[str, str] = {
+    "jev:wants_content": "he subtly asked or hinted to see/get your content or body",
+    "jev:price": "he asked about a price or what content costs",
+    "jev:says_yes_to_offer": "he accepted or said yes to what you offered or teased",
+}
+
+
+def prompt_hint(via: str | None) -> str:
+    """Advisory note injected into the chat LLM's user turn when Jev spots buying intent."""
+    if not via:
+        return ""
+    why = _HINT_LABELS.get(str(via), "he showed buying intent")
+    return (
+        f"BUY INTENT HINT (Jev): {why}. "
+        "YOU decide what fits the moment: if you want to sell him a matching vault PPV "
+        "with this reply, end with `SELL: yes` on its own final line (do NOT mention "
+        "prices or media counts — the PPV attaches separately); if it is better to tease, "
+        "chat, or hold off right now, reply normally without `SELL: yes`."
+    )
+
 _turn_cache: OrderedDict[tuple[str, int, str], tuple[float, "JevAskResult"]] = OrderedDict()
 _warn_last: dict[tuple[str, str], float] = {}
 

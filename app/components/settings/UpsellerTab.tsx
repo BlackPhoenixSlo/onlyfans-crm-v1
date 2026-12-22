@@ -485,9 +485,9 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
             <span className="text-sm">
               <span className="font-medium">Jev image/buy ask check (jev-1.14.0)</span>
               <span className="block max-md:hidden text-fg-dim text-xs">
-                Runs TypeSafe Jev on messages that didn&apos;t match basic ask keywords —
-                catches hints, vague content asks, price asks, and offer acceptances and
-                routes them straight into the vault PPV sender.
+                Runs TypeSafe Jev on subtle messages and passes a buy-intent hint to the
+                chat LLM — the chat LLM then decides whether to sell (<code>SELL: yes</code>)
+                or keep teasing.
               </span>
             </span>
           </label>

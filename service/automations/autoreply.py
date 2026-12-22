@@ -52,6 +52,7 @@ from . import _language
 # 🚫 no `_pins` import — pins unwired 2026-08-15, ruling in `_pins.py`'s docstring.
 from . import _customs
 from . import _voice  # whose voice this account writes in (NULL → 'her')
+from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (ARMED, OR)
 from . import sell_lane  # THE gate every priced send passes through
 from attribution import write_outbound_attribution
@@ -212,6 +213,7 @@ def _build_messages(persona: str, f: Fan, history: list[tuple[str, str]],
                     # Defaults OFF so every other caller (and every test) builds
                     # today's prompt byte-for-byte. See `_sell_signal`.
                     sell_signal: bool = False,
+                    jev_hint: str = "",
                     tip_ask_block: str = "",
                     custom_owed: bool = False,
                     painful_on: bool = True,
@@ -329,7 +331,8 @@ def _build_messages(persona: str, f: Fan, history: list[tuple[str, str]],
     user = (
         f"What you know about him:\n{facts_block}\n\n"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
-        "Reply to his last message now, in THIS MESSAGE's style."
+        + (f"{jev_hint}\n\n" if jev_hint else "")
+        + "Reply to his last message now, in THIS MESSAGE's style."
     )
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]
@@ -717,9 +720,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _jev = None
             vault_ask = content_ask or bool(_wide)
             if not ai_chatter_owns and not vault_ask:
+                # Jev advises the reply LLM instead of bypassing it; the LLM
+                # decides whether to emit `SELL: yes` and attach a vault PPV.
                 _jev = await lane.jev_ask(fid, last_in, history, at=inbound_at)
-                if _jev:
-                    vault_ask = True
 
             if client is None:
                 try:
@@ -744,7 +747,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # one run ship its whole reply budget plus unbounded priced PPVs.
             if vault_ask and await lane.sell(
                     client, fid, _sell_turn(last_in, inbound_at, fan_lang,
-                                            wide_ask=_wide, jev_ask=_jev),
+                                            wide_ask=_wide),
                     fan=f, dry_run=dry_run):
                 sent += 1
                 sent_ok = True   # a priced send IS a send: keep the lease to TTL
@@ -766,7 +769,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             msgs = _build_messages(persona, f, history, style, style_on=style_on,
                                    nonnative_on=nonnative_on, lang=fan_lang,
                                    content_ask=content_ask,
-                                   sell_signal=signal_on,
+                                   sell_signal=signal_on or bool(_jev),
+                                   jev_hint=_jev_ask.prompt_hint(_jev),
                                    tip_ask_block=tip_ask_block,
                                    painful_on=painful_on, clock=clock_line(clock_tz),
                                    v=v,
@@ -795,20 +799,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # they are only comparable across engines if both log on the same event.
             # `record`, not `decide`: the OR is not what acts here (see below), and a
             # `decide` whose verdict is thrown away reads like a bug.
-            if signal_on:
+            if signal_on or _jev:
                 _sell_signal.record(regex_says=vault_ask, model_says=_model_ask,
                                     account_id=account_id, fan_id=fid,
-                                    engine=_PURPOSE, via=_wide)
-            # …and what acts is the model-ONLY case, which is the recall this exists
-            # for. `vault_ask` is not an OR here but a BAR: the deterministic path
-            # already took its shot above and `continue`d on success, so reaching
-            # this line with it True means that sale was REFUSED (caps, no matching
-            # media) — and a refused ask must not be re-attempted on the same
-            # inbound. `sell_lane` memoes and counts it exactly once. It reads
-            # `vault_ask`, NOT `content_ask`: since the widened readers can take
-            # that first shot too, barring on the narrow one would re-attempt every
-            # refused "how much?" seconds later.
-            model_added_ask = signal_on and _model_ask and not vault_ask
+                                    engine=_PURPOSE, via=_wide or (_jev if _model_ask else None))
+            model_added_ask = (signal_on or bool(_jev)) and _model_ask and not vault_ask
             # Deterministic floor under ONPLATFORM_GUARDRAIL: if the model still leaked
             # a number / off-platform handle / meetup arrangement, swap for a deflection.
             # The shared send chokepoint (_outbound): off-platform guard, then the
@@ -921,7 +916,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 if model_added_ask and await lane.sell(
                         client, fid,
                         _sell_turn(last_in, inbound_at, fan_lang,
-                                   model_says_ask=True),
+                                   model_says_ask=True, jev_ask=_jev),
                         fan=f, dry_run=dry_run):
                     sent += 1
         finally:

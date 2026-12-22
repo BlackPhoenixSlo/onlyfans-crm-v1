@@ -123,6 +123,7 @@ from . import _quotes  # which bubble he quote-replied (resolver + prompt block)
 from . import _prompt_shape  # block grouping / facts ablation / task line
 from . import _ppv_caption  # the PPV caption prompt, over the media AND the man
 from . import sell_lane  # THE gate every priced send passes through (all engines)
+from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (shadow)
 # ppv_send owns the ONE price authority (`price_bounds`); ownership.py owns
 # the ONE ownership check (`owned_or_seen_media`, keyed on MEDIA — a fan who
@@ -6055,6 +6056,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
                     #   "show" — gate on, he asked: it moves to the USER message
                     canon: Literal["keep", "hide", "show"] = "keep",
                     sell_signal: bool = False,
+                    jev_hint: str = "",
                     style_on: bool = False,
                     nonnative_on: bool = False,
                     sell: _SellSurface = _NO_SELL,
@@ -6651,6 +6653,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         f"{claims_block}"
         f"{day_user}"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
+        + (f"{jev_hint}\n\n" if jev_hint else "")
         # `_quotes.REPLY_NOW` verbatim unless he quote-replied, so the ~93% of turns
         # with no quote build the prompt they always did.
         + quote.tail
@@ -8659,10 +8662,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _jev = None
             vault_ask = _language.is_content_ask(c.last_body, fan_lang) or bool(_wide)
             if not vault_ask and not seller_off:
+                # Jev advises the chat LLM rather than forcing a PPV directly;
+                # the LLM decides whether to emit `SELL: yes` or tease/chat first.
                 _jev = await lane.jev_ask(fan_id, c.last_in_text, c.messages,
                                           at=c.last_in_at)
-                if _jev:
-                    vault_ask = True
             # Lean-in pivot: he's getting physical/horny (ESCALATION) with something
             # to sell and HAS chatted a bit — ride it as an offer instead of teasing
             # again. An explicit content-ask already owns the pivot, so don't
@@ -9057,7 +9060,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                               buyer_facts=buyer_facts,
                                               clock=clock_line(clock_tz),
                                               day=day,
-                                              sell_signal=signal_on,
+                                              sell_signal=signal_on or bool(_jev),
+                                              jev_hint=_jev_ask.prompt_hint(_jev),
                                               v=v)
             try:
                 res = await llm_client.chat(
@@ -9094,11 +9098,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # is an OR now, and the same verdict rides the Turn into the lane below,
             # which is where the authoritative detector lives.
             raw, _model_ask = _sell_signal.parse(raw)
-            if signal_on:
+            if signal_on or _jev:
                 vault_ask = _sell_signal.decide(
                     regex_says=vault_ask, model_says=_model_ask,
                     account_id=account_id, fan_id=fan_id, engine=_PURPOSE,
-                    via=_wide)
+                    via=_wide or (_jev if _model_ask else None))
 
             # A rating with no number in it is not a rating — re-ask once. Placed AFTER
             # the marker parse on purpose; see _scored_or_re_asked for why.
@@ -9287,8 +9291,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # it a model-only ask is refused `R_NOT_ARMED` inside the gate
                     # however plainly `vault_ask` said yes out here.
                     fan_id, _sell_turn(c, fan_lang,
-                                       model_says_ask=signal_on and _model_ask,
-                                       wide_ask=_wide, jev_ask=_jev),
+                                       model_says_ask=(signal_on or bool(_jev)) and _model_ask,
+                                       wide_ask=_wide,
+                                       jev_ask=_jev if _model_ask else None),
                     fan=f,
                     blocked=seller_off,
                     counters=sell_lane.AskCounters(

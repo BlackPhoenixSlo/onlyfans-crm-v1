@@ -120,7 +120,7 @@ from ._persona import (
 from ._outbound import ConsistencyCtx, finalize_draft
 from . import cat_stickers  # reaction-gif pack (same roll/parse/send seam as ai_chatter)
 from . import gen_info  # profile_is_stale() — the refresh-if-stale hook below
-from . import sell_lane  # THE gate every priced send passes through
+from . import _jev_ask, _sell_signal, sell_lane  # THE gate every priced send passes through
 
 # A 200-from-OF without a message id can't be persisted (message_id is the PK),
 # so eligibility ("fan spoke last") would re-fire next tick → double-reply.
@@ -944,6 +944,7 @@ def _build_messages(persona: str, f: Fan, c: _Candidate,
                     # TODAY's day, bound to the creator-local hour it is read at.
                     # The empty `Day` → "" everywhere → byte-identical prompt.
                     day: "_daylog.Day" = _daylog.NO_DAY,
+                    jev_hint: str = "",
                     ) -> tuple[list[dict], list[str]]:
     """Compose the (system, user) pair — a faithful port of V1
     prompts.create_chat_response: a short, GIRLY, 100%-human reply that flirts
@@ -1188,6 +1189,7 @@ def _build_messages(persona: str, f: Fan, c: _Candidate,
         # OUTPUT-LANGUAGE block appended at the very END (prefix-cache safe); "" for en.
         + _language.output_language_directive(lang)
         + _customs.prompt_block(custom_owed, v.voice)
+        + (f"\n\n{_sell_signal.BLOCK}" if jev_hint else "")
     )
     # TIER B — what she has ALREADY told THIS fan. In the USER message because it
     # is per-fan and therefore never prefix-cached: putting it in the system
@@ -1209,7 +1211,8 @@ def _build_messages(persona: str, f: Fan, c: _Candidate,
         f"{claims_block}"
         f"{day_user}"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
-        "Reply to his last message now, in the STYLE FOR THIS MESSAGE above."
+        + (f"{jev_hint}\n\n" if jev_hint else "")
+        + "Reply to his last message now, in the STYLE FOR THIS MESSAGE above."
     )
     return ([{"role": "system", "content": system},
              {"role": "user", "content": user}], presented)
@@ -2027,20 +2030,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # A sale REPLACES this turn's reply, and COUNTS as one: `sent` is what
             # `max_replies` bounds, so a sale that skipped it would let a run ship
             # its whole reply budget plus an unbounded number of priced PPVs.
-            _jev_via = (
-                None if _language.is_content_ask(c.last_body, fan_lang)
-                else await lane.jev_ask(fan_id, c.last_body, c.messages, at=c.last_in_at)
-            )
             if await lane.sell(client, fan_id,
                                sell_lane.Turn(text=c.last_body, at=c.last_in_at,
                                               our_last_at=c.last_out_at,
-                                              lang=fan_lang,
-                                              jev_ask=_jev_via),
+                                              lang=fan_lang),
                                fan=f, dry_run=dry_run):
                 sent += 1
                 sent_ok = True   # a priced send IS a send — lease + state as one
                 await _mark_reply_sent(account_id, fan_id, now)
                 continue
+
+            _jev = (
+                None if _language.is_content_ask(c.last_body, fan_lang)
+                else await lane.jev_ask(fan_id, c.last_body, c.messages, at=c.last_in_at)
+            )
 
             # Cat-sticker roll (code-side rate control, same seam as ai_chatter):
             # deterministic per reply (fan + his latest text) so a re-run rolls
@@ -2063,7 +2066,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 clock=clock_line(clock_tz),
                 sticker_mode=sticker_mode,
                 day=day,
-                opener=opener, v=v)
+                opener=opener, v=v,
+                jev_hint=_jev_ask.prompt_hint(_jev))
             try:
                 res = await llm_client.chat(
                     model=model,
@@ -2085,6 +2089,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 continue
 
             raw = (res.content or "").strip()
+            raw, _model_ask = _sell_signal.parse(raw)
             # Sticker marker: ALWAYS strip protocol lines (a fan must never see
             # them); honor the tag only when this reply's roll offered the pack.
             raw, sticker_tag = cat_stickers.parse_marker(raw)
@@ -2298,6 +2303,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # Keep stored info current: refresh the profile when the gate says stale.
             await _maybe_refresh_profile(account_id, fan_id, c.fan_msg_n, now, f)
             sent += 1
+            if _jev and _model_ask and await lane.sell(
+                    client, fan_id,
+                    sell_lane.Turn(text=c.last_body, at=c.last_in_at,
+                                   our_last_at=c.last_out_at, lang=fan_lang,
+                                   model_says_ask=True, jev_ask=_jev),
+                    fan=f, dry_run=dry_run):
+                sent += 1
             # We just replied → clear the unread badge. A mark-read failure must
             # never break the (already-persisted) send.
             try:
