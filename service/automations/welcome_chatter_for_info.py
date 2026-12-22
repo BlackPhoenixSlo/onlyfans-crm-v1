@@ -1210,8 +1210,8 @@ def _build_messages(persona: str, f: Fan, c: _Candidate,
         f"{claims_block}"
         f"{day_user}"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
-        + (f"{jev_hint}\n\n" if jev_hint else "")
-        + "Reply to his last message now, in the STYLE FOR THIS MESSAGE above."
+        "Reply to his last message now, in the STYLE FOR THIS MESSAGE above."
+        + (f"\n\n{jev_hint}" if jev_hint else "")
     )
     return ([{"role": "system", "content": system},
              {"role": "user", "content": user}], presented)
@@ -2062,6 +2062,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     cat_stickers.cooldown_active(account_id, fan_id,
                                                  gap_min=sticker_cfg.gap_min),
                     skip_w=sticker_cfg.skip_w, solo_w=sticker_cfg.solo_w)
+            if _jev_adv.armed and sticker_mode == "solo":
+                sticker_mode = "skip"
             msgs, presented = _build_messages(
                 persona, f, c, asked, history_tail,
                 style_on=style_on, nonnative_on=nonnative_on,

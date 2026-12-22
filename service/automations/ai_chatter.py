@@ -6617,6 +6617,8 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         # until the exception was stated here.
         + (" A final STICKER: <tag> line is ALSO allowed (stripped — he only "
            "sees the gif)." if _sticker_block else "")
+        + (" A final SELL: yes line is ALSO allowed when selling (stripped — "
+           "he never sees it)." if sell_signal else "")
         # OUTPUT-LANGUAGE block at the very END (prefix-cache safe); "" for en. It also
         # pins the >>OFFER token so a Spanish reply never leaks a translated marker.
         + _language.output_language_directive(lang)
@@ -6653,10 +6655,10 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         f"{claims_block}"
         f"{day_user}"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
-        + (f"{jev_hint}\n\n" if jev_hint else "")
         # `_quotes.REPLY_NOW` verbatim unless he quote-replied, so the ~93% of turns
         # with no quote build the prompt they always did.
         + quote.tail
+        + (f"\n\n{jev_hint}" if jev_hint else "")
     )
     # Arm G. Every transform is off by default and each is a no-op when off, so this
     # call is byte-transparent until an account opts in. Applied HERE, on the
@@ -9029,6 +9031,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 already_ask=vault_ask,
                 blocked=seller_off or kind in _TURNS_NOT_SELLING or bool(_hook_plan),
             )
+            if _jev_adv.armed and sticker_mode == "solo":
+                sticker_mode = "skip"
             msgs, presented = _build_messages(persona, f, c, asked, tail,
                                               shape=_shape,
                                               canon=canon,

@@ -105,12 +105,12 @@ def prompt_hint(via: str | None) -> str:
     key = str(via).removeprefix("jev:")
     why = _HINT_LABELS.get(key, "he showed buying intent")
     return (
-        f"BUY INTENT HINT (Jev): {why}. "
-        "YOU decide what fits the moment: if you want to sell him a matching vault PPV "
-        "with this reply, write your normal reply first and then add `SELL: yes` on its "
-        "own final line (stripped before sending — never mention prices or media counts, "
-        "the PPV attaches separately); if it is better to tease, chat, or hold off right "
-        "now, reply normally without `SELL: yes`."
+        f"BUY INTENT HINT (Jev): {why}.\n"
+        "A matching vault PPV can attach automatically to this reply. "
+        "Unless it is clearly the wrong moment to sell (he is upset, venting, or not buying), "
+        "write your normal reply and end on a new final line with ONLY:\n"
+        "SELL: yes\n"
+        "(Never mention prices or pic counts. Omit SELL: yes only if you decide to hold off.)"
     )
 
 

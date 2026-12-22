@@ -103,7 +103,12 @@ TEASE_SELL_RATE = 0.33
 # The colon carries the discrimination, exactly as it does for `STICKER:` — "sell"
 # is an ordinary word in a real body ("i sell customs"), "SELL:" is not.
 _MARKER_RE = protocol_marker_re(r"SELL[ \t]*:")
-_JEV_HINT_ECHO_RE = re.compile(r"(?im)^[^\n]*BUY INTENT HINT\s*\(Jev\)[^\n]*(?:\n|$)")
+_JEV_HINT_ECHO_RE = re.compile(
+    r"(?im)^[^\n]*BUY INTENT HINT\s*\(Jev\)[^\n]*"
+    r"(?:\nA matching vault PPV[^\n]*(?:\nSELL[ \t]*:[^\n]*)?"
+    r"(?:\n\(Never mention prices[^\n]*)?)?"
+    r"(?:\n|$)"
+)
 
 # Wrapper punctuation + sentence enders the model dresses a marker in.
 _TAIL_TRIM = "*_~`\"'()[]{}.!, "

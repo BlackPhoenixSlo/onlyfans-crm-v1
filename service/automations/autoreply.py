@@ -318,7 +318,9 @@ def _build_messages(persona: str, f: Fan, history: list[tuple[str, str]],
         f"{v.humanizer + chr(10) + chr(10) if style_on else v.emoji_vocab}"
         f"{NONNATIVE_REGISTER + chr(10) + chr(10) if nonnative_on else ''}"
         "Your reply is ONLY the message text — no JSON, quotes, or metadata."
-        f"{_language.output_language_directive(lang)}"
+        + (" A final SELL: yes line is ALSO allowed when selling (stripped — "
+           "he never sees it)." if sell_signal else "")
+        + f"{_language.output_language_directive(lang)}"
         f"{_customs.prompt_block(custom_owed, v.voice)}"
         # LAST, and after the output contract it is the sanctioned exception to —
         # same placement as the closer's, so a model that has read one prompt reads
@@ -328,8 +330,8 @@ def _build_messages(persona: str, f: Fan, history: list[tuple[str, str]],
     user = (
         f"What you know about him:\n{facts_block}\n\n"
         f"Recent conversation (oldest→newest):\n{convo}\n\n"
-        + (f"{jev_hint}\n\n" if jev_hint else "")
-        + "Reply to his last message now, in THIS MESSAGE's style."
+        "Reply to his last message now, in THIS MESSAGE's style."
+        + (f"\n\n{jev_hint}" if jev_hint else "")
     )
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]
