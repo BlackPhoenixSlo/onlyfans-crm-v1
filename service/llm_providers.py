@@ -29,8 +29,16 @@ load_dotenv(_ENV_FILE, override=False)
 @dataclass(frozen=True)
 class LLMProvider:
     name: str          # "grok" | "deepseek"
-    base_url: str      # OpenAI-compatible base
+    base_url: str      # OpenAI-compatible base (empty when configured via base_url_env)
     api_key_env: str   # env var holding the bearer key
+    base_url_env: str = ""  # optional env/secrets_store var supplying base_url
+
+    def resolved_base_url(self) -> str:
+        raw = (_api_key(self.base_url_env) if self.base_url_env else "") or self.base_url
+        url = raw.strip().rstrip("/")
+        if url.endswith("/chat/completions"):
+            url = url[:-len("/chat/completions")]
+        return url
 
 
 # Both keys are CONFIRMED present in service/.env (verified 2026-06-04, 19 §4).
@@ -46,6 +54,9 @@ PROVIDERS: dict[str, LLMProvider] = {
     # choices rather than a routing error. Probed 2026-08-27.
     "zai": LLMProvider("zai", "https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),
     "typesafe": LLMProvider("typesafe", "https://api.typesafe.ai", "TYPESAFE_API_KEY"),
+    # Self-hosted OpenAI-compatible endpoint (e.g. RunPod vLLM). URL lives in
+    # secrets_store / env so ephemeral pod URLs never enter git.
+    "twin": LLMProvider("twin", "", "TWIN_LLM_API_KEY", base_url_env="TWIN_LLM_BASE_URL"),
 }
 
 

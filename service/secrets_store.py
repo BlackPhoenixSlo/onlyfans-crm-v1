@@ -69,6 +69,18 @@ KNOWN: dict[str, dict] = {
         "help": "Optional provider for chat replies (z.ai). Only needed if an "
                 "account's Brain is set to a GLM model.",
     },
+    "TWIN_LLM_BASE_URL": {
+        "label": "Twin LLM base URL",
+        "group": "AI models",
+        "secret": False,
+        "help": "Base URL for your self-hosted OpenAI-compatible chat endpoint "
+                "(e.g. https://<pod>-8000.proxy.runpod.net/v1). Blank = fall back to GLM/DeepSeek.",
+    },
+    "TWIN_LLM_API_KEY": {
+        "label": "Twin LLM API key",
+        "group": "AI models",
+        "help": "Bearer token for your self-hosted Twin LLM endpoint. Leave blank if unused.",
+    },
     "HELP_ASSISTANT_DEEPSEEK_KEY": {
         "label": "Help-bot fallback key (DeepSeek)",
         "group": "AI models",

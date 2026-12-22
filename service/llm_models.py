@@ -99,6 +99,14 @@ class LLMModel:
     # the Brain dropdown is derived from MODELS.keys(), so anything added here
     # is offerable to an operator the moment it lands.
     vision_ok: bool = False
+    # Optional chat-mode sampling overrides (applied only when response_format
+    # is None so JSON extractors keep low temperature and full token budget).
+    extra_body: Mapping[str, Any] = _NO_REASONING
+    # Ordered backup models tried automatically when this model fails or its
+    # endpoint is down/unconfigured. Never bypasses LLMCapExceeded.
+    fallback_models: tuple[str, ...] = ()
+    timeout_s: float | None = None
+    max_attempts: int | None = None
 
     def reasoning_keys(self) -> dict[str, Any]:
         """A FRESH copy of the reasoning body fragment, safe to splice into a
@@ -112,6 +120,9 @@ class LLMModel:
         deployment. Nothing does that today. This makes it so that nothing can.
         """
         return copy.deepcopy(dict(self.reasoning_body))
+
+    def extra_keys(self) -> dict[str, Any]:
+        return copy.deepcopy(dict(self.extra_body))
 
     def wire_model(self) -> str:
         """The model name to put on the request body (provider's real name)."""
@@ -248,6 +259,24 @@ MODELS: dict[str, LLMModel] = {
         # it, so offering it would be offering a setting that does nothing.
         reasoning_body=_body(thinking={"type": "disabled"}),
     ),
+    # Self-hosted fine-tuned Gemma 4 31B twin on vLLM (RunPod) with automatic
+    # fallback to GLM-5.3-Flash then DeepSeek-V4-Flash if the pod is down/slow.
+    "gemma-4-31b-twin-v2": LLMModel(
+        "gemma-4-31b-twin-v2", "twin",
+        reasoning_body=_body(chat_template_kwargs={"enable_thinking": False}),
+        extra_body=_body(
+            temperature=0.72,
+            top_p=0.92,
+            top_k=50,
+            min_p=0.06,
+            repetition_penalty=1.03,
+            presence_penalty=0.05,
+            max_tokens=512,
+        ),
+        fallback_models=("glm-5.3-flash", "deepseek-v4-flash"),
+        timeout_s=25.0,
+        max_attempts=1,
+    ),
 }
 
 # The pin must be offerable. A model that defaults to an effort it does not
@@ -257,3 +286,8 @@ for _mid, _m in MODELS.items():
     assert not _m.reasoning_effort or _m.reasoning_effort in _m.effort_choices, (
         f"{_mid}: pinned reasoning_effort {_m.reasoning_effort!r} is not in "
         f"effort_choices {_m.effort_choices}")
+    for _fb in _m.fallback_models:
+        assert _fb in MODELS and _fb != _mid, (
+            f"{_mid}: invalid fallback model {_fb!r}")
+        assert not MODELS[_fb].fallback_models, (
+            f"{_mid}: chained fallback {_fb!r} must be terminal")

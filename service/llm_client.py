@@ -96,6 +96,10 @@ _REQUEST_TIMEOUT_S = 120.0
 _LLM_MAX_ATTEMPTS = 3
 _LLM_RETRY_BACKOFF_S = 1.5          # ×attempt: 1.5s, then 3.0s
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+# Short skip window for fallback-backed providers after a transport/HTTP outage
+# so a stopped self-hosted pod fails over in 0ms instead of blocking every fan.
+_PROVIDER_COOLDOWN_S = 60.0
+_provider_unhealthy_until: dict[str, float] = {}
 
 # Defensive: strip a <think>…</think> reasoning block if a provider ever inlines
 # it into `content` instead of the separate `reasoning_content` field.
@@ -839,7 +843,7 @@ async def reserve_external(
 
 # ── Public entry point ─────────────────────────────────────────────────────
 
-async def chat(
+async def _chat_once(
     *,
     model: str,
     messages: list[dict],
@@ -850,40 +854,6 @@ async def chat(
     temperature: float = 0.7,
     reasoning_effort: str = "",
 ) -> LLMResult:
-    """Call an OpenAI-compatible LLM (Grok, DeepSeek or Z.ai) with full cost + audit.
-
-    Flow (19 §2):
-      1. Resolve model -> provider -> base_url, then the KEY of the agency that
-         owns `account_id` (fail-fast on any gap — see _tenant_api_key).
-      2. ATOMICALLY reserve the estimated cost against the daily soft cap
-         (05 §7) BEFORE firing — raises LLMCapExceeded if it doesn't fit.
-      3. Write a pending `grok_calls` row.
-      4. POST {base_url}/chat/completions.
-      5. Fill tokens/cost + finalize the call row; reconcile the daily rollup.
-
-    Args:
-        model:           a key of MODELS (e.g. "grok-4-1-fast-non-reasoning").
-        messages:        OpenAI chat messages (already variable-substituted).
-        purpose:         attribution tag (gen_info / welcome / welcome_chatter_for_info_reply / …).
-        account_id:      per-account cap + audit attribution, AND the agency
-                         whose API key pays for the call (_tenant_api_key).
-        fan_id:          optional fan attribution.
-        response_format: e.g. {"type": "json_object"} for structured output.
-        temperature:     sampling temperature.
-        reasoning_effort: OPTIONAL override of how hard a reasoning model may
-                         think. Leave it empty and the model's own pin is used
-                         — the right answer almost everywhere, and why this no
-                         longer defaults to a value. The accepted strings are
-                         PER PROVIDER and not interchangeable: DeepSeek takes
-                         "low"/"medium"/"high", Z.ai takes "low"/"high"/"max"
-                         and 400s on "medium" — so the legal set is per MODEL
-                         (`effort_choices`), not per provider. Passing one to a
-                         model that has none is an error, not a no-op. See
-                         `effort_options` / `_resolve_effort`.
-
-    Raises:
-        LLMConfigError, LLMCapExceeded, LLMHTTPError.
-    """
     mdl, prov = _resolve(model)
     # Before the cap reservation and the audit row, exactly where the old
     # combined _resolve raised: a call with no usable credential must cost
@@ -891,9 +861,15 @@ async def chat(
     # provider would reject.
     stored_effort = "" if reasoning_effort else await _account_effort(account_id, mdl)
     effort = _resolve_effort(mdl, reasoning_effort, stored=stored_effort)
+    base_url = prov.resolved_base_url()
+    if not base_url or not base_url.startswith(("http://", "https://")):
+        raise LLMConfigError(
+            f"{prov.base_url_env or prov.name} base URL is missing/invalid — "
+            f"configure it in Setup → Keys"
+        )
     api_key = await _tenant_api_key(account_id, prov, purpose)
 
-    url = prov.base_url.rstrip("/") + "/chat/completions"
+    url = base_url + "/chat/completions"
     endpoint = httpx.URL(url).path  # "/v1/chat/completions" (grok) | "/chat/completions" (deepseek)
 
     now = datetime.utcnow()
@@ -914,27 +890,17 @@ async def chat(
     }
     if response_format is not None:
         body["response_format"] = response_format
-    # The reasoning mode, stated explicitly and never by omission — the model
-    # registry holds the exact body keys, so there is nothing to branch on here.
-    #
-    # Omission is the failure this rule was written from. DeepSeek V4 reasons by
-    # default, so an absent `thinking` field means "whatever the provider
-    # defaults to today", and that default moved under us (see llm_models); on
-    # the flash model it burns the whole output budget reasoning and returns
-    # content="" — a silent empty reply, worse than a 400. Omitting the field on
-    # glm-4.5-air leaves it reasoning too. `enable_thinking: false` is the
-    # obvious-looking alternative on both and is SILENTLY IGNORED by both.
-    #
-    # reasoning_content comes back in its own field; we strip it before any JSON
-    # parse.
+    else:
+        body.update(mdl.extra_keys())
     body.update(mdl.reasoning_keys())
     if effort:
         body["reasoning_effort"] = effort
+    eff_temp = float(body.get("temperature", temperature))
 
     # ── 3. Pending audit row ────────────────────────────────────────────
     call_id = await _insert_pending_call(
         purpose=purpose, provider=prov.name, account_id=account_id, fan_id=fan_id,
-        model=model, endpoint=endpoint, temperature=temperature,
+        model=model, endpoint=endpoint, temperature=eff_temp,
         request_body=body, now=now,
     )
 
@@ -948,12 +914,14 @@ async def chat(
     # The reservation + audit row above are made ONCE. Only the network round
     # trip repeats; a permanent failure finalizes and releases exactly once,
     # below, when the attempts run out.
+    max_attempts = mdl.max_attempts or _LLM_MAX_ATTEMPTS
+    timeout_s = mdl.timeout_s or _REQUEST_TIMEOUT_S
     data = None
-    for attempt in range(_LLM_MAX_ATTEMPTS):
-        last = attempt + 1 >= _LLM_MAX_ATTEMPTS
+    for attempt in range(max_attempts):
+        last = attempt + 1 >= max_attempts
         t0 = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_S) as client:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
                 resp = await client.post(url, headers=headers, json=body)
             latency_ms = int(round((time.monotonic() - t0) * 1000))
             resp.raise_for_status()
@@ -967,7 +935,7 @@ async def chat(
             if e.response.status_code in _RETRYABLE_STATUS and not last:
                 log.warning("llm_client: %s HTTP %s — retry %d/%d model=%s purpose=%s",
                             prov.name, e.response.status_code, attempt + 1,
-                            _LLM_MAX_ATTEMPTS, model, purpose)
+                            max_attempts, model, purpose)
                 await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
                 continue
             # On an error row, upgrade the receipt to carry the image-redacted
@@ -988,7 +956,7 @@ async def chat(
             if not last:
                 log.warning("llm_client: %s %s — retry %d/%d model=%s purpose=%s latency=%dms",
                             prov.name, type(e).__name__, attempt + 1,
-                            _LLM_MAX_ATTEMPTS, model, purpose, latency_ms)
+                            max_attempts, model, purpose, latency_ms)
                 await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
                 continue
             await _finalize_call(call_id, status="error", error_text=msg[:2000],
@@ -1029,11 +997,6 @@ async def chat(
     await _finalize_call(
         call_id,
         status="done",
-        # response_json is NOT stored. Its only ever-reader was the one-shot
-        # `status` backfill in migration 20260604_0200 (which tested IS NOT
-        # NULL, never the content) and that has long since run. Everything we
-        # actually use from it — usage counts, finish_reason, fingerprint — is
-        # denormalized into columns right here.
         response_text=(content or "")[:_RESP_TEXT_CAP],
         latency_ms=latency_ms,
         tokens_in=tokens_in,
@@ -1044,11 +1007,6 @@ async def chat(
     # Reconcile the rollup with the real cost (delta vs. the estimate reserved).
     await _adjust_daily(day, account_id, actual_mc - reserve_mc, 0, now, prov.name)
 
-    # reasoning= is DIAGNOSTIC ONLY and is deliberately not a column. Providers
-    # that report it count it INSIDE completion_tokens (confirmed on both), so
-    # cost and the cap are already right without it; a prod migration for a
-    # counter that only ever answers "is this model thinking more than we think"
-    # is not proportionate. Absent (None) on providers that don't report it.
     log.info("llm_client: %s %s purpose=%s latency=%dms in=%s out=%s cache_hit=%s "
              "reasoning=%s cost=%dmc",
              prov.name, model, purpose, latency_ms, tokens_in, tokens_out,
@@ -1068,3 +1026,74 @@ async def chat(
         latency_ms=latency_ms,
         raw=data,
     )
+
+
+async def chat(
+    *,
+    model: str,
+    messages: list[dict],
+    purpose: str,
+    account_id: str,
+    fan_id: int | None = None,
+    response_format: dict | None = None,
+    temperature: float = 0.7,
+    reasoning_effort: str = "",
+) -> LLMResult:
+    """Call an OpenAI-compatible LLM with cost accounting, audit, and optional
+    model-level backups (`LLMModel.fallback_models`)."""
+    mdl, prov = _resolve(model)
+    if reasoning_effort:
+        _resolve_effort(mdl, reasoning_effort)
+    if not mdl.fallback_models:
+        return await _chat_once(
+            model=model, messages=messages, purpose=purpose,
+            account_id=account_id, fan_id=fan_id,
+            response_format=response_format, temperature=temperature,
+            reasoning_effort=reasoning_effort,
+        )
+
+    chain = (model, *mdl.fallback_models)
+    wants_json = bool(response_format and response_format.get("type") == "json_object")
+    last_res: LLMResult | None = None
+    for idx, cand in enumerate(chain):
+        has_more = idx + 1 < len(chain)
+        is_primary = idx == 0
+        if is_primary:
+            until = _provider_unhealthy_until.get(prov.name, 0.0)
+            if until > time.monotonic():
+                log.info("llm_client: skipping %s (cooldown) -> backup=%s purpose=%s account=%s",
+                         model, chain[idx + 1], purpose, account_id)
+                continue
+        try:
+            res = await _chat_once(
+                model=cand, messages=messages, purpose=purpose,
+                account_id=account_id, fan_id=fan_id,
+                response_format=response_format, temperature=temperature,
+                reasoning_effort=reasoning_effort if is_primary else "",
+            )
+        except LLMCapExceeded:
+            raise
+        except (LLMHTTPError, LLMConfigError) as e:
+            if not has_more:
+                if last_res is not None:
+                    return last_res
+                raise
+            if is_primary and isinstance(e, LLMHTTPError):
+                _provider_unhealthy_until[prov.name] = time.monotonic() + _PROVIDER_COOLDOWN_S
+            log.warning("llm_client: fallback %s -> %s (%s) purpose=%s account=%s",
+                        cand, chain[idx + 1], e, purpose, account_id)
+            continue
+
+        if is_primary:
+            _provider_unhealthy_until.pop(prov.name, None)
+        bad_empty = not (res.content or "").strip()
+        bad_json = wants_json and res.parsed is None
+        if has_more and (bad_empty or bad_json):
+            last_res = res
+            reason = "empty content" if bad_empty else "unparseable json_object"
+            log.warning("llm_client: fallback %s -> %s (%s) purpose=%s account=%s",
+                        cand, chain[idx + 1], reason, purpose, account_id)
+            continue
+        return res
+    assert last_res is not None
+    return last_res

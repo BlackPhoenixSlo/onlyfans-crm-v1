@@ -17,6 +17,7 @@ export const LABELS: Record<string, string> = {
   deepinfra: "DeepInfra API key",
   grok: "Grok (x.ai) API key",
   zai: "Z.ai (GLM) API key",
+  twin: "Twin LLM (self-hosted) API key",
 };
 
 /** A DeepSeek key is `sk-` + 32 hex and nothing else on this list looks like
@@ -43,4 +44,5 @@ export const HELP: Record<string, string> = {
   deepinfra: "Vision — vault image describes and inbound-photo replies. deepinfra.com.",
   grok: "Optional second provider (x.ai). Only needed if a model of yours uses it.",
   zai: "Chat replies only — GLM models. Not used for vault or photo describes. z.ai.",
+  twin: "Self-hosted OpenAI-compatible chat endpoint (e.g. RunPod vLLM). Falls back to GLM/DeepSeek if down.",
 };
