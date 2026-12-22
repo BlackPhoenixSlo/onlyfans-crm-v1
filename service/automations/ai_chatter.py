@@ -6623,7 +6623,6 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         # pins the >>OFFER token so a Spanish reply never leaks a translated marker.
         + _language.output_language_directive(lang)
         + _customs.prompt_block(custom_owed, v.voice)
-        + life_tip
     )
     # TIER B — what she has ALREADY told THIS fan. USER message (per-fan, never
     # prefix-cached) — same placement and reasoning as welcome_chatter_for_info's. ai_chatter
@@ -6658,6 +6657,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         # `_quotes.REPLY_NOW` verbatim unless he quote-replied, so the ~93% of turns
         # with no quote build the prompt they always did.
         + quote.tail
+        + (f"\n\n{life_tip.strip()}" if life_tip else "")
         + (f"\n\n{jev_hint}" if jev_hint else "")
     )
     # Arm G. Every transform is off by default and each is a no-op when off, so this
