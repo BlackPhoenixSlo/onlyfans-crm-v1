@@ -11,19 +11,18 @@ import operator
 import os
 import struct
 import tempfile
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-import httpx
 from sqlalchemy import select
 
 import llm_client
-import llm_providers
-import tenant_keys
+import llm_external
 import vault_scripts
 from db.engine import get_session
 from db.models import VaultFolder, VaultFolderItem, VaultItem
@@ -34,7 +33,7 @@ log = logging.getLogger("of-relay.automation.vault_meaning")
 DEFAULT_PROVIDER = "deepinfra"
 DEFAULT_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 DEFAULT_MIN_SCORE = 0.30
-SUPPORTED_PROVIDERS = ("deepinfra", "openrouter")
+SUPPORTED_PROVIDERS = ("deepinfra",)
 
 _BATCH_SIZE = 64
 _BATCH_TIMEOUT_S = 30.0
@@ -43,9 +42,13 @@ _MAX_TEXT_CHARS = 1200
 _DESC_SNIPPET_CHARS = 240
 _SHOOT_FOLDER_MIN = 2
 _SHOOT_FOLDER_MAX = 50
+_INDEX_CACHE_MAX = 64
 _QUERY_CACHE_MAX = 256
 _QUERY_CACHE_TTL_S = 600.0
+_QUERY_BACKOFF_S = 30.0
+_INDEX_STALE_S = 3600.0
 _BG_REFRESH_COOLDOWN_S = 900.0
+_BAD_INDEX_WARN_COOLDOWN_S = 300.0
 _INDEX_MAGIC = b"VMB1"
 
 _BULK_FOLDER_PREFIXES = (
@@ -94,21 +97,32 @@ class _Index:
     mtime_ns: int = 0
 
 
-_index_cache: dict[str, _Index] = {}
+_cache_lock = threading.Lock()
+_index_cache: OrderedDict[str, _Index] = OrderedDict()
+_bad_index_mtime: OrderedDict[str, tuple[int, float]] = OrderedDict()
 _query_cache: OrderedDict[tuple[str, str, str], tuple[float, array.array]] = OrderedDict()
+_query_backoff_until: OrderedDict[str, float] = OrderedDict()
 _refresh_locks: dict[str, asyncio.Lock] = {}
-_bg_last_attempt: dict[str, float] = {}
+_bg_last_attempt: OrderedDict[str, float] = OrderedDict()
+_bg_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _bounded_set(d: OrderedDict, key: Any, val: Any, limit: int) -> None:
+    d[key] = val
+    d.move_to_end(key)
+    while len(d) > limit:
+        d.popitem(last=False)
 
 
 def _store_dir() -> Path:
     explicit = os.environ.get("VAULT_MEANING_DIR", "").strip()
     if explicit:
         return Path(explicit)
-    # Reuse the existing bind-mounted vault_stills parent on Docker deployments
-    # so embeddings survive container rebuilds without compose edits.
+    # Persist inside the bind-mounted VAULT_IMAGE_DIR so embeddings survive
+    # container rebuilds without compose edits.
     img_dir = os.environ.get("VAULT_IMAGE_DIR", "").strip()
     if img_dir:
-        return Path(img_dir).parent / "meaning"
+        return Path(img_dir) / "_meaning"
     return Path(__file__).resolve().parent.parent / "vault_meaning"
 
 
@@ -118,13 +132,19 @@ def _index_path(account_id: str) -> Path:
 
 
 def clear_cache(account_id: str | None = None) -> None:
-    if account_id is None:
-        _index_cache.clear()
-        _query_cache.clear()
-        _bg_last_attempt.clear()
-    else:
-        _index_cache.pop(str(account_id), None)
-        _bg_last_attempt.pop(str(account_id), None)
+    with _cache_lock:
+        if account_id is None:
+            _index_cache.clear()
+            _bad_index_mtime.clear()
+            _query_cache.clear()
+            _query_backoff_until.clear()
+            _bg_last_attempt.clear()
+        else:
+            aid = str(account_id)
+            _index_cache.pop(aid, None)
+            _bad_index_mtime.pop(aid, None)
+            _query_backoff_until.pop(aid, None)
+            _bg_last_attempt.pop(aid, None)
 
 
 def _normalize(vec: list[float] | array.array) -> array.array | None:
@@ -185,28 +205,6 @@ def _parse_of_folder_ids(raw: str | None) -> list[int]:
     return []
 
 
-async def _embedding_endpoint(account_id: str, provider: str) -> tuple[str, str]:
-    prov_name = str(provider or DEFAULT_PROVIDER).strip().lower()
-    if prov_name == "openrouter":
-        owners = await tenant_keys.owners_of(str(account_id))
-        key = ""
-        if len(owners) == 1:
-            key = await tenant_keys.get_key(owners[0], "openrouter")
-        elif not owners:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-        if not key:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-        if not key:
-            raise llm_client.LLMConfigError("openrouter API key missing for vault_meaning")
-        return "https://openrouter.ai/api/v1/embeddings", key
-
-    prov = llm_providers.PROVIDERS.get(prov_name)
-    if prov is None:
-        raise llm_client.LLMConfigError(f"unknown embedding provider {prov_name!r}")
-    key = await llm_client._tenant_api_key(str(account_id), prov, purpose="vault_meaning")
-    return f"{prov.base_url.rstrip('/')}/embeddings", key
-
-
 async def embed_texts(
     account_id: str,
     texts: list[str],
@@ -214,50 +212,37 @@ async def embed_texts(
     provider: str = DEFAULT_PROVIDER,
     model: str = DEFAULT_MODEL,
     timeout_s: float = _BATCH_TIMEOUT_S,
+    max_attempts: int = 3,
+    purpose: str = "vault_meaning_embed",
 ) -> list[array.array | None]:
     if not texts:
         return []
-    url, api_key = await _embedding_endpoint(account_id, provider)
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    prov_name = str(provider or DEFAULT_PROVIDER).strip().lower()
+    if prov_name not in SUPPORTED_PROVIDERS:
+        raise llm_client.LLMConfigError(f"unsupported embedding provider {prov_name!r}")
     out: list[array.array | None] = [None] * len(texts)
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        for start in range(0, len(texts), _BATCH_SIZE):
-            batch = texts[start:start + _BATCH_SIZE]
-            resp = None
-            last_err: Exception | None = None
-            for attempt in range(3):
-                try:
-                    resp = await client.post(
-                        url,
-                        headers=headers,
-                        json={"model": model, "input": batch},
-                    )
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                        await asyncio.sleep(1.0 * (attempt + 1))
-                        continue
-                    break
-                except (httpx.TimeoutException, httpx.TransportError) as e:
-                    last_err = e
-                    if attempt < 2:
-                        await asyncio.sleep(1.0 * (attempt + 1))
-                        continue
-                    raise
-            if resp is None:
-                raise RuntimeError(f"embedding request failed: {last_err}")
-            if resp.status_code >= 400:
-                raise llm_client.LLMHTTPError(
-                    f"embedding HTTP {resp.status_code}: {resp.text[:200]}",
-                    status=resp.status_code,
-                )
-            data = resp.json().get("data") or []
-            for item in data:
-                idx = int(item.get("index", -1))
-                emb = item.get("embedding")
-                if 0 <= idx < len(batch) and isinstance(emb, list) and emb:
-                    out[start + idx] = _normalize(emb)
+    for start in range(0, len(texts), _BATCH_SIZE):
+        batch = texts[start:start + _BATCH_SIZE]
+        est_mc = max(5, len(batch))
+        payload, _ms = await llm_external.post_external_json(
+            provider=prov_name,
+            path="/embeddings",
+            payload={"model": model, "input": batch},
+            purpose=purpose,
+            account_id=str(account_id),
+            model=model,
+            timeout_s=timeout_s,
+            max_attempts=max_attempts,
+            est_millicents=est_mc,
+        )
+        data = payload.get("data") or []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            idx = int(item.get("index", -1))
+            emb = item.get("embedding")
+            if 0 <= idx < len(batch) and isinstance(emb, list) and emb:
+                out[start + idx] = _normalize(emb)
     return out
 
 
@@ -297,36 +282,61 @@ def _save_index(idx: _Index) -> Path:
             pass
         raise
     idx.mtime_ns = path.stat().st_mtime_ns
-    _index_cache[str(idx.account_id)] = idx
+    aid = str(idx.account_id)
+    with _cache_lock:
+        _bad_index_mtime.pop(aid, None)
+        _bounded_set(_index_cache, aid, idx, _INDEX_CACHE_MAX)
     return path
+
+
+def _invalidate_disk_index(account_id: str) -> None:
+    aid = str(account_id)
+    with _cache_lock:
+        _index_cache.pop(aid, None)
+        _bad_index_mtime.pop(aid, None)
+    path = _index_path(aid)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def load_index(account_id: str) -> _Index | None:
     aid = str(account_id)
     path = _index_path(aid)
     if not path.is_file():
-        _index_cache.pop(aid, None)
+        with _cache_lock:
+            _index_cache.pop(aid, None)
+            _bad_index_mtime.pop(aid, None)
         return None
     try:
         mtime_ns = path.stat().st_mtime_ns
     except OSError:
         return None
-    cached = _index_cache.get(aid)
-    if cached is not None and cached.mtime_ns == mtime_ns:
-        return cached
+    with _cache_lock:
+        cached = _index_cache.get(aid)
+        if cached is not None and cached.mtime_ns == mtime_ns:
+            _index_cache.move_to_end(aid)
+            return cached
+        bad = _bad_index_mtime.get(aid)
+        if bad is not None and bad[0] == mtime_ns:
+            return None
     try:
         with gzip.open(path, "rb") as gz:
             magic = gz.read(4)
             if magic != _INDEX_MAGIC:
-                return None
-            hdr_len = struct.unpack("<I", gz.read(4))[0]
+                raise ValueError("bad index magic")
+            hdr_len_bytes = gz.read(4)
+            if len(hdr_len_bytes) != 4:
+                raise ValueError("truncated index header length")
+            hdr_len = struct.unpack("<I", hdr_len_bytes)[0]
             header = json.loads(gz.read(hdr_len).decode("utf-8"))
             dim = int(header["dim"])
             raw_pieces = header.get("pieces") or []
             vec_bytes = gz.read()
         stride = dim * 4
         if dim <= 0 or len(vec_bytes) != len(raw_pieces) * stride:
-            return None
+            raise ValueError("corrupt index vector payload")
         pieces: list[PieceMeta] = []
         vecs: list[array.array] = []
         by_id: dict[int, int] = {}
@@ -360,10 +370,21 @@ def load_index(account_id: str) -> _Index | None:
             folder_sizes={str(k): int(v) for k, v in (header.get("folder_sizes") or {}).items()},
             mtime_ns=mtime_ns,
         )
-        _index_cache[aid] = idx
+        with _cache_lock:
+            _bad_index_mtime.pop(aid, None)
+            _bounded_set(_index_cache, aid, idx, _INDEX_CACHE_MAX)
         return idx
-    except Exception:
-        log.warning("vault_meaning load failed account=%s", aid, exc_info=True)
+    except Exception as e:
+        now = time.monotonic()
+        should_warn = False
+        with _cache_lock:
+            prev_bad = _bad_index_mtime.get(aid)
+            if prev_bad is None or now - prev_bad[1] >= _BAD_INDEX_WARN_COOLDOWN_S:
+                should_warn = True
+            _bounded_set(_bad_index_mtime, aid, (mtime_ns, now), _INDEX_CACHE_MAX)
+            _index_cache.pop(aid, None)
+        if should_warn:
+            log.warning("vault_meaning load failed account=%s: %s", aid, e)
         return None
 
 
@@ -500,9 +521,29 @@ def _lock_for(account_id: str) -> asyncio.Lock:
     aid = str(account_id)
     lock = _refresh_locks.get(aid)
     if lock is None:
+        if len(_refresh_locks) >= _INDEX_CACHE_MAX:
+            for k in list(_refresh_locks):
+                if not _refresh_locks[k].locked():
+                    _refresh_locks.pop(k, None)
+                if len(_refresh_locks) < _INDEX_CACHE_MAX:
+                    break
         lock = asyncio.Lock()
         _refresh_locks[aid] = lock
     return lock
+
+
+def _refresh_result(
+    status: str, *, aid: str, prov: str, mdl: str, t0: float,
+    pieces: int = 0, usable: int = 0, embedded: int = 0,
+    reused: int = 0, dropped: int = 0, dim: int = 0, **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "status": status, "account_id": aid, "provider": prov, "model": mdl,
+        "pieces": pieces, "usable": usable, "embedded": embedded,
+        "reused": reused, "dropped": dropped, "dim": dim,
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        **extra,
+    }
 
 
 async def refresh(
@@ -519,9 +560,15 @@ async def refresh(
 
     async with _lock_for(aid):
         live, shoot_sizes = await _load_live_pieces(aid)
-        existing = None if force else load_index(aid)
+        if not live:
+            await asyncio.to_thread(_invalidate_disk_index, aid)
+            return _refresh_result("empty", aid=aid, prov=prov, mdl=mdl, t0=t0)
+
+        existing = None if force else await asyncio.to_thread(load_index, aid)
         reuse_map: dict[tuple[int, str], array.array] = {}
+        expected_dim = 0
         if existing is not None and existing.provider == prov and existing.model == mdl:
+            expected_dim = existing.dim
             for p, v in zip(existing.pieces, existing.vecs):
                 reuse_map[(p.media_id, p.text_hash)] = v
 
@@ -544,15 +591,47 @@ async def refresh(
                 aid, to_embed_texts, provider=prov, model=mdl,
                 timeout_s=_BATCH_TIMEOUT_S,
             )
-            for pos, vec in zip(to_embed_idx, new_vecs):
-                if vec is not None:
-                    vecs[pos] = vec
-                    embedded += 1
+            new_dims = {len(v) for v in new_vecs if v is not None and len(v) > 0}
+            if len(new_dims) > 1:
+                log.warning("vault_meaning mixed dims account=%s expected=%d got=%s — keeping prior index",
+                            aid, expected_dim, sorted(new_dims))
+                return _refresh_result("error", aid=aid, prov=prov, mdl=mdl, t0=t0,
+                                       pieces=len(live), reused=reused, dropped=len(to_embed_texts),
+                                       dim=expected_dim, error="dim_mismatch")
+            if expected_dim > 0 and new_dims and next(iter(new_dims)) != expected_dim:
+                new_dim = next(iter(new_dims))
+                if reused > 0:
+                    full_vecs = await embed_texts(
+                        aid, [text for _m, text in live], provider=prov, model=mdl,
+                        timeout_s=_BATCH_TIMEOUT_S,
+                    )
+                    full_dims = {len(v) for v in full_vecs if v is not None and len(v) > 0}
+                    # Require COMPLETE, dimension-consistent embeddings before replacing a valid index.
+                    if (len(full_vecs) != len(live)
+                            or any(v is None for v in full_vecs)
+                            or full_dims != {new_dim}):
+                        log.warning("vault_meaning incomplete dim-shift rebuild account=%s expected=%d got=%s — keeping prior index",
+                                    aid, expected_dim, sorted(full_dims or new_dims))
+                        return _refresh_result("error", aid=aid, prov=prov, mdl=mdl, t0=t0,
+                                               pieces=len(live), reused=reused, dropped=len(live),
+                                               dim=expected_dim, error="dim_mismatch")
+                    vecs, reused, embedded, expected_dim = full_vecs, 0, len(full_vecs), new_dim
+                else:
+                    expected_dim = new_dim
+                    for pos, vec in zip(to_embed_idx, new_vecs):
+                        if vec is not None:
+                            vecs[pos] = vec
+                            embedded += 1
+            else:
+                for pos, vec in zip(to_embed_idx, new_vecs):
+                    if vec is not None:
+                        vecs[pos] = vec
+                        embedded += 1
 
         final_pieces: list[PieceMeta] = []
         final_vecs: list[array.array] = []
         by_id: dict[int, int] = {}
-        dim = 0
+        dim = expected_dim
         dropped = 0
         for (meta, _text), vec in zip(live, vecs):
             if vec is None:
@@ -568,19 +647,9 @@ async def refresh(
             final_vecs.append(vec)
 
         if not final_pieces or dim == 0:
-            return {
-                "status": "empty",
-                "account_id": aid,
-                "provider": prov,
-                "model": mdl,
-                "pieces": len(live),
-                "usable": 0,
-                "embedded": embedded,
-                "reused": reused,
-                "dropped": dropped,
-                "dim": 0,
-                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-            }
+            return _refresh_result("error", aid=aid, prov=prov, mdl=mdl, t0=t0,
+                                   pieces=len(live), embedded=embedded, reused=reused,
+                                   dropped=dropped, error="no_usable_embeddings")
 
         idx = _Index(
             account_id=aid,
@@ -593,26 +662,26 @@ async def refresh(
             by_id=by_id,
             folder_sizes=shoot_sizes,
         )
-        path = _save_index(idx)
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        log.info(
-            "vault_meaning refreshed account=%s model=%s usable=%d embedded=%d reused=%d dropped=%d dim=%d ms=%d",
-            aid, mdl, len(final_pieces), embedded, reused, dropped, dim, elapsed_ms,
-        )
-        return {
-            "status": "ok",
-            "account_id": aid,
-            "provider": prov,
-            "model": mdl,
-            "pieces": len(live),
-            "usable": len(final_pieces),
-            "embedded": embedded,
-            "reused": reused,
-            "dropped": dropped,
-            "dim": dim,
-            "path": str(path),
-            "elapsed_ms": elapsed_ms,
-        }
+        path = await asyncio.to_thread(_save_index, idx)
+        res = _refresh_result("ok", aid=aid, prov=prov, mdl=mdl, t0=t0,
+                              pieces=len(live), usable=len(final_pieces),
+                              embedded=embedded, reused=reused, dropped=dropped,
+                              dim=dim, path=str(path))
+        log.info("vault_meaning refreshed account=%s model=%s usable=%d embedded=%d reused=%d dropped=%d dim=%d ms=%d",
+                 aid, mdl, len(final_pieces), embedded, reused, dropped, dim, res["elapsed_ms"])
+        return res
+
+
+def _is_index_stale(idx: _Index) -> bool:
+    if not idx.updated_at:
+        return True
+    try:
+        dt = datetime.fromisoformat(idx.updated_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() >= _INDEX_STALE_S
+    except Exception:
+        return True
 
 
 def maybe_refresh_bg(
@@ -623,9 +692,11 @@ def maybe_refresh_bg(
 ) -> bool:
     aid = str(account_id)
     now = time.monotonic()
-    if now - _bg_last_attempt.get(aid, 0.0) < _BG_REFRESH_COOLDOWN_S:
-        return False
-    _bg_last_attempt[aid] = now
+    with _cache_lock:
+        last = _bg_last_attempt.get(aid)
+        if last is not None and now - last < _BG_REFRESH_COOLDOWN_S:
+            return False
+        _bounded_set(_bg_last_attempt, aid, now, _INDEX_CACHE_MAX * 2)
 
     async def _run() -> None:
         try:
@@ -634,7 +705,9 @@ def maybe_refresh_bg(
             log.warning("vault_meaning bg refresh failed account=%s", aid, exc_info=True)
 
     try:
-        asyncio.get_running_loop().create_task(_run())
+        task = asyncio.get_running_loop().create_task(_run())
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
         return True
     except RuntimeError:
         return False
@@ -652,56 +725,43 @@ async def _embed_query(
         return None
     ckey = (provider, model, clean.lower())
     now = time.monotonic()
-    hit = _query_cache.get(ckey)
-    if hit is not None and now - hit[0] < _QUERY_CACHE_TTL_S:
-        _query_cache.move_to_end(ckey)
-        return hit[1]
-    vecs = await embed_texts(
-        account_id, [clean], provider=provider, model=model, timeout_s=_QUERY_TIMEOUT_S,
-    )
+    aid = str(account_id)
+    with _cache_lock:
+        hit = _query_cache.get(ckey)
+        if hit is not None and now - hit[0] < _QUERY_CACHE_TTL_S:
+            _query_cache.move_to_end(ckey)
+            return hit[1]
+        until = _query_backoff_until.get(aid)
+        if until is not None and now < until:
+            return None
+    try:
+        vecs = await embed_texts(
+            aid, [clean], provider=provider, model=model,
+            timeout_s=_QUERY_TIMEOUT_S, max_attempts=1,
+            purpose="vault_meaning_query",
+        )
+    except Exception:
+        with _cache_lock:
+            _bounded_set(_query_backoff_until, aid, time.monotonic() + _QUERY_BACKOFF_S,
+                         _INDEX_CACHE_MAX * 2)
+        raise
     vec = vecs[0] if vecs else None
     if vec is not None:
-        _query_cache[ckey] = (now, vec)
-        _query_cache.move_to_end(ckey)
-        while len(_query_cache) > _QUERY_CACHE_MAX:
-            _query_cache.popitem(last=False)
+        with _cache_lock:
+            _bounded_set(_query_cache, ckey, (now, vec), _QUERY_CACHE_MAX)
     return vec
 
 
-async def rank(
-    account_id: str,
-    query: str,
+def _score_rank(
+    idx: _Index,
+    qvec: array.array,
     *,
-    media_kind: str | None = None,
-    exclude: Iterable[int] = (),
-    company: bool = False,
-    limit: int = 30,
-    min_score: float = DEFAULT_MIN_SCORE,
-    provider: str | None = None,
-    model: str | None = None,
+    want_kind: str | None,
+    excluded: set[int],
+    company: bool,
+    min_score: float,
+    limit: int,
 ) -> list[Match]:
-    aid = str(account_id)
-    prov = str(provider or DEFAULT_PROVIDER).strip().lower()
-    mdl = str(model or DEFAULT_MODEL).strip()
-    idx = load_index(aid)
-    if idx is None or idx.provider != prov or idx.model != mdl:
-        maybe_refresh_bg(aid, provider=prov, model=mdl)
-        if idx is None:
-            return []
-        # If an index exists for a prior model, still query with its model so
-        # vector spaces match rather than returning nothing during a model swap.
-        prov, mdl = idx.provider, idx.model
-
-    try:
-        qvec = await _embed_query(aid, query, provider=prov, model=mdl)
-    except Exception:
-        log.warning("vault_meaning query embed failed account=%s", aid, exc_info=True)
-        return []
-    if qvec is None or len(qvec) != idx.dim:
-        return []
-
-    excluded = {int(m) for m in exclude}
-    want_kind = str(media_kind or "").strip().lower() or None
     scored: list[tuple[float, int]] = []
     for i, piece in enumerate(idx.pieces):
         if piece.media_id in excluded:
@@ -738,74 +798,97 @@ async def rank(
     return out
 
 
-def shoot_mates(
+async def rank(
+    account_id: str,
+    query: str,
+    *,
+    media_kind: str | None = None,
+    exclude: Iterable[int] = (),
+    company: bool = False,
+    limit: int = 30,
+    min_score: float = DEFAULT_MIN_SCORE,
+    provider: str | None = None,
+    model: str | None = None,
+) -> list[Match]:
+    aid = str(account_id)
+    prov = str(provider or DEFAULT_PROVIDER).strip().lower()
+    mdl = str(model or DEFAULT_MODEL).strip()
+    idx = await asyncio.to_thread(load_index, aid)
+    if idx is None or idx.provider != prov or idx.model != mdl:
+        maybe_refresh_bg(aid, provider=prov, model=mdl)
+        return []
+    if _is_index_stale(idx):
+        maybe_refresh_bg(aid, provider=prov, model=mdl)
+
+    try:
+        qvec = await _embed_query(aid, query, provider=prov, model=mdl)
+    except Exception:
+        log.warning("vault_meaning query embed failed account=%s", aid, exc_info=True)
+        return []
+    if qvec is None or len(qvec) != idx.dim:
+        return []
+
+    excluded = {int(m) for m in exclude}
+    want_kind = str(media_kind or "").strip().lower() or None
+    return await asyncio.to_thread(
+        _score_rank, idx, qvec,
+        want_kind=want_kind, excluded=excluded,
+        company=company, min_score=min_score, limit=limit,
+    )
+
+
+_DEFAULT_TIER_RANKS = {"sfw": 0, "suggestive": 1, "explicit": 2, "hardcore": 3}
+
+
+def _neighbor_setup(
     account_id: str,
     anchor_media_id: int,
     *,
-    allowed_ids: Iterable[int] | None = None,
-    exclude: Iterable[int] = (),
-    media_kind: str | None = "photo",
-    max_tier_rank: int | None = None,
-    tier_ranks: dict[str, int] | None = None,
-    same_tier_only: bool = False,
-    company: bool = False,
-    limit: int = 8,
-) -> list[int]:
+    allowed_ids: Iterable[int] | None,
+    exclude: Iterable[int],
+    media_kind: str | None,
+    max_tier_rank: int | None,
+    tier_ranks: dict[str, int] | None,
+    same_tier_only: bool,
+    company: bool,
+) -> tuple[_Index, PieceMeta, array.array, Any] | None:
     idx = load_index(str(account_id))
     if idx is None:
-        return []
+        return None
     pos = idx.by_id.get(int(anchor_media_id))
     if pos is None:
-        return []
+        return None
     anchor = idx.pieces[pos]
-    anchor_vec = idx.vecs[pos]
     allowed = {int(m) for m in allowed_ids} if allowed_ids is not None else None
     excluded = {int(m) for m in exclude} | {anchor.media_id}
     want_kind = str(media_kind or "").strip().lower() or None
-    t_ranks = tier_ranks or {"sfw": 0, "suggestive": 1, "explicit": 2, "hardcore": 3}
+    t_ranks = tier_ranks or _DEFAULT_TIER_RANKS
     anchor_rank = t_ranks.get(anchor.tier, 1)
     cap_rank = anchor_rank if max_tier_rank is None else min(anchor_rank, max_tier_rank)
 
     def _eligible(p: PieceMeta) -> bool:
-        if p.media_id in excluded:
+        if p.media_id in excluded or (allowed is not None and p.media_id not in allowed):
             return False
-        if allowed is not None and p.media_id not in allowed:
-            return False
-        if want_kind and p.kind != want_kind:
-            return False
-        if not company and p.solo < 0:
+        if (want_kind and p.kind != want_kind) or (not company and p.solo < 0):
             return False
         pr = t_ranks.get(p.tier, 1)
-        if same_tier_only:
-            if pr != anchor_rank:
-                return False
-        elif pr > cap_rank:
-            return False
-        return True
+        return (pr == anchor_rank) if same_tier_only else (pr <= cap_rank)
 
-    cands: list[tuple[tuple, int, PieceMeta]] = []
-    if anchor.script_id:
-        for i, p in enumerate(idx.pieces):
-            if p.script_id == anchor.script_id and _eligible(p):
-                sim = sum(map(operator.mul, anchor_vec, idx.vecs[i]))
-                cands.append(((0, abs(p.script_seq - anchor.script_seq), -sim, p.media_id), i, p))
+    return idx, anchor, idx.vecs[pos], _eligible
 
-    if not cands and anchor.shoot_folders:
-        # Pick mates from the smallest shoot folder first to keep outfits coherent.
-        folder_order = {f: rank_i for rank_i, f in enumerate(anchor.shoot_folders)}
-        for i, p in enumerate(idx.pieces):
-            if not p.shoot_folders or not _eligible(p):
-                continue
-            shared = [folder_order[f] for f in p.shoot_folders if f in folder_order]
-            if not shared:
-                continue
-            sim = sum(map(operator.mul, anchor_vec, idx.vecs[i]))
-            cands.append(((1, min(shared), -sim, p.media_id), i, p))
 
-    cands.sort(key=lambda x: x[0])
+def _dedup_piece_ids(
+    pieces: Iterable[PieceMeta],
+    *,
+    anchor_hash: str,
+    exclude_hashes: Iterable[str],
+    limit: int,
+) -> list[int]:
     out: list[int] = []
-    seen_hashes: set[str] = {anchor.content_hash} if anchor.content_hash else set()
-    for _key, _i, p in cands:
+    seen_hashes: set[str] = {str(h) for h in exclude_hashes if h}
+    if anchor_hash:
+        seen_hashes.add(anchor_hash)
+    for p in pieces:
         if p.content_hash and p.content_hash in seen_hashes:
             continue
         if p.content_hash:
@@ -814,6 +897,56 @@ def shoot_mates(
         if len(out) >= limit:
             break
     return out
+
+
+def shoot_mates(
+    account_id: str,
+    anchor_media_id: int,
+    *,
+    allowed_ids: Iterable[int] | None = None,
+    exclude: Iterable[int] = (),
+    exclude_hashes: Iterable[str] = (),
+    media_kind: str | None = "photo",
+    max_tier_rank: int | None = None,
+    tier_ranks: dict[str, int] | None = None,
+    same_tier_only: bool = False,
+    company: bool = False,
+    limit: int = 8,
+) -> list[int]:
+    ctx = _neighbor_setup(
+        account_id, anchor_media_id, allowed_ids=allowed_ids, exclude=exclude,
+        media_kind=media_kind, max_tier_rank=max_tier_rank, tier_ranks=tier_ranks,
+        same_tier_only=same_tier_only, company=company,
+    )
+    if ctx is None:
+        return []
+    idx, anchor, anchor_vec, _eligible = ctx
+
+    cands: list[tuple[tuple, PieceMeta]] = []
+    if anchor.script_id:
+        for i, p in enumerate(idx.pieces):
+            if p.script_id == anchor.script_id and _eligible(p):
+                sim = sum(map(operator.mul, anchor_vec, idx.vecs[i]))
+                cands.append(((0, abs(p.script_seq - anchor.script_seq), -sim, p.media_id), p))
+    if not cands and anchor.shoot_folders:
+        # Pick mates from the smallest shoot folder first to keep outfits coherent.
+        folder_order = {f: rank_i for rank_i, f in enumerate(anchor.shoot_folders)}
+        for i, p in enumerate(idx.pieces):
+            if not p.shoot_folders or not _eligible(p):
+                continue
+            shared = [folder_order[f] for f in p.shoot_folders if f in folder_order]
+            if shared:
+                sim = sum(map(operator.mul, anchor_vec, idx.vecs[i]))
+                cands.append(((1, min(shared), -sim, p.media_id), p))
+    cands.sort(key=lambda x: x[0])
+    return _dedup_piece_ids(
+        (p for _k, p in cands), anchor_hash=anchor.content_hash,
+        exclude_hashes=exclude_hashes, limit=limit,
+    )
+
+
+async def shoot_mates_async(account_id: str, anchor_media_id: int, **kwargs: Any) -> list[int]:
+    return await asyncio.to_thread(shoot_mates, account_id, anchor_media_id, **kwargs)
 
 
 def similar_pieces(
@@ -822,6 +955,7 @@ def similar_pieces(
     *,
     allowed_ids: Iterable[int] | None = None,
     exclude: Iterable[int] = (),
+    exclude_hashes: Iterable[str] = (),
     media_kind: str | None = "photo",
     max_tier_rank: int | None = None,
     tier_ranks: dict[str, int] | None = None,
@@ -830,54 +964,26 @@ def similar_pieces(
     min_score: float = 0.0,
     limit: int = 12,
 ) -> list[int]:
-    idx = load_index(str(account_id))
-    if idx is None:
+    ctx = _neighbor_setup(
+        account_id, anchor_media_id, allowed_ids=allowed_ids, exclude=exclude,
+        media_kind=media_kind, max_tier_rank=max_tier_rank, tier_ranks=tier_ranks,
+        same_tier_only=same_tier_only, company=company,
+    )
+    if ctx is None:
         return []
-    pos = idx.by_id.get(int(anchor_media_id))
-    if pos is None:
-        return []
-    anchor = idx.pieces[pos]
-    anchor_vec = idx.vecs[pos]
-    allowed = {int(m) for m in allowed_ids} if allowed_ids is not None else None
-    excluded = {int(m) for m in exclude} | {anchor.media_id}
-    want_kind = str(media_kind or "").strip().lower() or None
-    t_ranks = tier_ranks or {"sfw": 0, "suggestive": 1, "explicit": 2, "hardcore": 3}
-    anchor_rank = t_ranks.get(anchor.tier, 1)
-    cap_rank = anchor_rank if max_tier_rank is None else min(anchor_rank, max_tier_rank)
+    idx, anchor, anchor_vec, _eligible = ctx
 
-    scored: list[tuple[float, PieceMeta]] = []
-    for i, p in enumerate(idx.pieces):
-        if p.media_id in excluded:
-            continue
-        if allowed is not None and p.media_id not in allowed:
-            continue
-        if want_kind and p.kind != want_kind:
-            continue
-        if not company and p.solo < 0:
-            continue
-        pr = t_ranks.get(p.tier, 1)
-        if same_tier_only:
-            if pr != anchor_rank:
-                return_skip = True
-            else:
-                return_skip = False
-            if return_skip:
-                continue
-        elif pr > cap_rank:
-            continue
-        sim = sum(map(operator.mul, anchor_vec, idx.vecs[i]))
-        if sim >= min_score:
-            scored.append((sim, p))
+    scored = [
+        (sim, p)
+        for i, p in enumerate(idx.pieces)
+        if _eligible(p) and (sim := sum(map(operator.mul, anchor_vec, idx.vecs[i]))) >= min_score
+    ]
     scored.sort(key=lambda pair: (-pair[0], pair[1].media_id))
+    return _dedup_piece_ids(
+        (p for _s, p in scored), anchor_hash=anchor.content_hash,
+        exclude_hashes=exclude_hashes, limit=limit,
+    )
 
-    out: list[int] = []
-    seen_hashes: set[str] = {anchor.content_hash} if anchor.content_hash else set()
-    for _sim, p in scored:
-        if p.content_hash and p.content_hash in seen_hashes:
-            continue
-        if p.content_hash:
-            seen_hashes.add(p.content_hash)
-        out.append(p.media_id)
-        if len(out) >= limit:
-            break
-    return out
+
+async def similar_pieces_async(account_id: str, anchor_media_id: int, **kwargs: Any) -> list[int]:
+    return await asyncio.to_thread(similar_pieces, account_id, anchor_media_id, **kwargs)

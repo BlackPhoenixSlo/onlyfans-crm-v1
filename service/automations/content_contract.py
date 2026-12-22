@@ -103,6 +103,7 @@ class Resolution:
     # What she CAN send when the answer to his ask is no. A refusal that offers
     # nothing is silence, and silence is the failure shape this map keeps hitting.
     alternatives: list[int] = field(default_factory=list)
+    rejected_ids: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:

@@ -497,6 +497,24 @@ def _semantic_query(contract: Contract) -> str:
     return " ".join(contract.terms or ())
 
 
+_NEAREST_MIN_SCORE = 0.15
+
+
+async def _live_described_ids(account_id: str, media_ids: list[int]) -> set[int]:
+    if not media_ids:
+        return set()
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(VaultItem.media_id).where(
+                VaultItem.account_id == str(account_id),
+                VaultItem.media_id.in_(media_ids),
+                VaultItem.removed_at.is_(None),
+                VaultItem.describe_status == "described",
+            )
+        )).scalars().all()
+    return {int(m) for m in rows}
+
+
 async def _semantic_pool(account_id: str, contract: Contract, seen: set[int],
                          cfg: dict | None, *,
                          media_kind: str | None = None,
@@ -522,7 +540,19 @@ async def _semantic_pool(account_id: str, contract: Contract, seen: set[int],
         provider=cfg.get("vault_meaning_provider"),
         model=cfg.get("vault_meaning_model"),
     )
-    return [(h.media_id, h.desc[:_DESC_LEN]) for h in hits if h.desc]
+    live = await _live_described_ids(account_id, [h.media_id for h in hits if h.desc])
+    return [(h.media_id, h.desc[:_DESC_LEN]) for h in hits if h.desc and h.media_id in live]
+
+
+async def _semantic_alternatives(account_id: str, fan_id: int, contract: Contract,
+                                 seen: set[int], cfg: dict | None, count: int,
+                                 *, generic: bool) -> list[int]:
+    alt_pool = (
+        [] if generic
+        else await _semantic_pool(account_id, contract, seen, cfg,
+                                  media_kind=None, min_score=_NEAREST_MIN_SCORE, limit=count)
+    )
+    return await _alternatives(account_id, fan_id, alt_pool, seen, count)
 
 
 async def _substitutes(account_id: str, fan_id: int, contract: Contract,
@@ -535,10 +565,11 @@ async def _substitutes(account_id: str, fan_id: int, contract: Contract,
     SQL draw stays underneath it as the floor, never as the first answer.
     """
     use_pool = list(pool)
-    if not use_pool and cfg and cfg.get("vault_meaning_enabled"):
+    if not use_pool:
         # Media-kind filter may have emptied `pool`; relax kind for semantic nearest.
         use_pool = await _semantic_pool(
-            account_id, contract, seen, cfg, media_kind=None, min_score=0.15, limit=40,
+            account_id, contract, seen, cfg, media_kind=None,
+            min_score=_NEAREST_MIN_SCORE, limit=40,
         )
     if use_pool:
         try:
@@ -610,20 +641,19 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
             return _empty(contract, UNSUPPORTED_SUBJECT)
     else:
         have = {mid for mid, _ in trusted}
-        semantic: list[tuple[int, str]] = []
-        if not generic and cfg and cfg.get("vault_meaning_enabled"):
-            semantic = [
+        semantic: list[tuple[int, str]] = (
+            [] if generic
+            else [
                 (m, t) for m, t in await _semantic_pool(
                     account_id, contract, seen, cfg, media_kind=contract.media_kind,
                 )
                 if m not in have
             ]
-            have.update(m for m, _ in semantic)
-        found = [(m, t) for m, t in
-                 await _described_pool(account_id, seen, contract.media_kind,
-                                       contract.terms)
-                 if m not in have]
-        pool = (trusted + semantic + found)[:_CANDIDATES_MAX]
+        )
+        have.update(m for m, _ in semantic)
+        found = await _described_pool(account_id, seen | have, contract.media_kind,
+                                      contract.terms)
+        pool = trusted + semantic + found
     trusted_ids = {mid for mid, _ in trusted}
     if not pool:
         # `_described_pool` already degrades a vocabulary miss to a broad draw, so
@@ -632,40 +662,30 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         # account whose videos are undescribed — one live account carries 121
         # videos and 99 audio clips with none of the audio described) or he
         # really has seen it all.
-        alt_pool = (
-            await _semantic_pool(account_id, contract, seen, cfg,
-                                 media_kind=None, min_score=0.15, limit=count)
-            if (not generic and cfg and cfg.get("vault_meaning_enabled"))
-            else []
-        )
         return _empty(contract,
                       NO_MEDIA_OF_KIND if contract.media_kind in MEDIA_KINDS
                       else EXHAUSTED_FOR_FAN,
-                      alternatives=await _alternatives(account_id, fan_id, alt_pool,
-                                                       seen, count))
+                      alternatives=await _semantic_alternatives(
+                          account_id, fan_id, contract, seen, cfg, count, generic=generic))
 
     # Media kind is a promise too: "send me a video" is not satisfied by a photo,
     # and this is why the whole vault is in the pool — the curated feet shelves
     # are stills, so a video can only ever come from the retrieved side.
+    # Filter by kind BEFORE truncating to _CANDIDATES_MAX so a large curated
+    # photo shelf cannot evict matching videos before kind filtering runs.
     if contract.media_kind in MEDIA_KINDS:
         kinds = await kind_of(account_id, [mid for mid, _ in pool])
         pool = [(mid, t) for mid, t in pool
                 if kinds.get(mid, contract.media_kind) == contract.media_kind]
         trusted_ids &= {mid for mid, _ in pool}
         if not pool:
-            alt_pool = (
-                await _semantic_pool(account_id, contract, seen, cfg,
-                                     media_kind=None, min_score=0.15, limit=count)
-                if (not generic and cfg and cfg.get("vault_meaning_enabled"))
-                else []
-            )
             return _empty(contract, NO_MEDIA_OF_KIND,
-                          alternatives=await _alternatives(account_id, fan_id, alt_pool,
-                                                           seen, count))
+                          alternatives=await _semantic_alternatives(
+                              account_id, fan_id, contract, seen, cfg, count, generic=generic))
 
-    # SOLO unless he asked otherwise. Applied to the whole pool — including the
-    # curated shelves, which a human filed by SUBJECT and never by who else was
-    # in the frame, so "a human picked it" is not evidence about company.
+    # SOLO unless he asked otherwise. Applied to the whole pool BEFORE
+    # `_CANDIDATES_MAX` truncation — including curated shelves, so a large
+    # group-photo shelf cannot evict matching solo media before solo filtering.
     if not contract.company:
         keep = set(await solo_only(account_id, [mid for mid, _ in pool]))
         pool = [(mid, t) for mid, t in pool if mid in keep]
@@ -677,6 +697,9 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
             return _empty(contract, NO_SOLO_MEDIA,
                           alternatives=await _alternatives(account_id, fan_id, [],
                                                            seen, count))
+
+    pool = pool[:_CANDIDATES_MAX]
+    trusted_ids &= {mid for mid, _ in pool}
 
     considered = len(pool)
     model = await resolve_model(account_id, "content_resolver")
@@ -720,9 +743,11 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
     if not machine:
         return Resolution(picked, contract, considered=considered)
     try:
-        kept = human + await _verify(
+        verified = await _verify(
             account_id, fan_id, contract,
             [(mid, by_id.get(mid, "")) for mid in machine], model)
+        verified_set = set(verified)
+        kept = human + verified
         kept = [mid for mid in picked if mid in set(kept)]   # keep rank order
     except Exception:
         # 🚨 A verifier that cannot run is not a pass. The whole point of this
@@ -731,17 +756,18 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                     account_id, fan_id, exc_info=True)
         return _empty(contract, LLM_UNAVAILABLE, considered=considered)
 
+    rejected_ids = tuple(mid for mid in machine if mid not in verified_set)
     rejected = len(picked) - len(kept)
     if not kept:
         return _empty(contract, VERIFY_REJECTED, considered=considered,
-                      rejected_by_verify=rejected)
+                      rejected_by_verify=rejected, rejected_ids=rejected_ids)
     # A STRICT promise is all-or-nothing: if the verifier threw any of it out,
     # what is left is a partial delivery of an exclusive claim. Refuse instead.
     if contract.strict and rejected:
         return _empty(contract, VERIFY_REJECTED, considered=considered,
-                      rejected_by_verify=rejected)
+                      rejected_by_verify=rejected, rejected_ids=rejected_ids)
     return Resolution(kept, contract, considered=considered,
-                      rejected_by_verify=rejected)
+                      rejected_by_verify=rejected, rejected_ids=rejected_ids)
 
 
 def explain(res: Resolution) -> str:

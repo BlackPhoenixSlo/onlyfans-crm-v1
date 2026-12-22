@@ -120,7 +120,7 @@ from ._persona import (
 from ._outbound import ConsistencyCtx, finalize_draft
 from . import cat_stickers  # reaction-gif pack (same roll/parse/send seam as ai_chatter)
 from . import gen_info  # profile_is_stale() — the refresh-if-stale hook below
-from . import _jev_ask, _sell_signal, sell_lane  # THE gate every priced send passes through
+from . import _sell_signal, sell_lane  # THE gate every priced send passes through
 
 # A 200-from-OF without a message id can't be persisted (message_id is the PK),
 # so eligibility ("fan spoke last") would re-fire next tick → double-reply.
@@ -1189,7 +1189,6 @@ def _build_messages(persona: str, f: Fan, c: _Candidate,
         # OUTPUT-LANGUAGE block appended at the very END (prefix-cache safe); "" for en.
         + _language.output_language_directive(lang)
         + _customs.prompt_block(custom_owed, v.voice)
-        + (f"\n\n{_sell_signal.BLOCK}" if jev_hint else "")
     )
     # TIER B — what she has ALREADY told THIS fan. In the USER message because it
     # is per-fan and therefore never prefix-cached: putting it in the system
@@ -2030,19 +2029,27 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # A sale REPLACES this turn's reply, and COUNTS as one: `sent` is what
             # `max_replies` bounds, so a sale that skipped it would let a run ship
             # its whole reply budget plus an unbounded number of priced PPVs.
-            if await lane.sell(client, fan_id,
-                               sell_lane.Turn(text=c.last_body, at=c.last_in_at,
-                                              our_last_at=c.last_out_at,
-                                              lang=fan_lang),
-                               fan=f, dry_run=dry_run):
+            async def _sell_and_mark(turn: sell_lane.Turn, *, mark_sent: bool) -> bool:
+                nonlocal sent, sent_ok
+                if sent >= max_replies:
+                    return False
+                if not await lane.sell(client, fan_id, turn, fan=f, dry_run=dry_run):
+                    return False
                 sent += 1
                 sent_ok = True   # a priced send IS a send — lease + state as one
-                await _mark_reply_sent(account_id, fan_id, now)
+                if mark_sent and not dry_run:
+                    await _mark_reply_sent(account_id, fan_id, now)
+                return True
+
+            if await _sell_and_mark(
+                    sell_lane.Turn(text=c.last_body, at=c.last_in_at,
+                                   our_last_at=c.last_out_at, lang=fan_lang),
+                    mark_sent=True):
                 continue
 
-            _jev = (
-                None if _language.is_content_ask(c.last_body, fan_lang)
-                else await lane.jev_ask(fan_id, c.last_body, c.messages, at=c.last_in_at)
+            _jev_adv = await lane.advise(
+                fan_id, c.last_body, c.messages, at=c.last_in_at,
+                already_ask=_language.is_content_ask(c.last_body, fan_lang),
             )
 
             # Cat-sticker roll (code-side rate control, same seam as ai_chatter):
@@ -2067,7 +2074,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 sticker_mode=sticker_mode,
                 day=day,
                 opener=opener, v=v,
-                jev_hint=_jev_ask.prompt_hint(_jev))
+                jev_hint=_jev_adv.hint)
             try:
                 res = await llm_client.chat(
                     model=model,
@@ -2090,6 +2097,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
             raw = (res.content or "").strip()
             raw, _model_ask = _sell_signal.parse(raw)
+            if _jev_adv.armed:
+                _sell_signal.record(regex_says=False, model_says=_model_ask,
+                                    account_id=account_id, fan_id=fan_id,
+                                    engine=_PURPOSE, via=_jev_adv.via_if(_model_ask))
             # Sticker marker: ALWAYS strip protocol lines (a fan must never see
             # them); honor the tag only when this reply's roll offered the pack.
             raw, sticker_tag = cat_stickers.parse_marker(raw)
@@ -2147,6 +2158,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 recent_out = [b for d, b in c.messages if d == "out"]
                 parts = _dedupe_lead_reaction(parts, recent_out)
             if not parts and sticker_tag is None:
+                if (_jev_adv.armed and _model_ask
+                        and await _sell_and_mark(
+                            _jev_adv.turn(text=c.last_body, at=c.last_in_at,
+                                          our_last_at=c.last_out_at,
+                                          lang=fan_lang, model_says_ask=True),
+                            mark_sent=True)):
+                    continue
                 errors += 1
                 log.debug("welcome_chatter_for_info dropped echo-only reply account=%s fan=%s",
                           account_id, fan_id)
@@ -2303,13 +2321,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # Keep stored info current: refresh the profile when the gate says stale.
             await _maybe_refresh_profile(account_id, fan_id, c.fan_msg_n, now, f)
             sent += 1
-            if _jev and _model_ask and await lane.sell(
-                    client, fan_id,
-                    sell_lane.Turn(text=c.last_body, at=c.last_in_at,
-                                   our_last_at=c.last_out_at, lang=fan_lang,
-                                   model_says_ask=True, jev_ask=_jev),
-                    fan=f, dry_run=dry_run):
-                sent += 1
+            if _jev_adv.armed and _model_ask:
+                await _sell_and_mark(
+                    _jev_adv.turn(text=c.last_body, at=c.last_in_at,
+                                  our_last_at=c.last_out_at,
+                                  lang=fan_lang, model_says_ask=True),
+                    mark_sent=False)
             # We just replied → clear the unread badge. A mark-read failure must
             # never break the (already-persisted) send.
             try:

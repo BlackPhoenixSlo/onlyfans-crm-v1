@@ -185,7 +185,7 @@ export interface AiChatterConfig {
   value_caps_price?: boolean;
   /** Semantic exact-request matching over described vault items (off by default). */
   vault_meaning_enabled?: boolean;
-  vault_meaning_provider?: "deepinfra" | "openrouter";
+  vault_meaning_provider?: "deepinfra";
   vault_meaning_model?: string;
   vault_meaning_min_score?: number;
   /** PPV bundle filling: "shoot" (default) or "fill" (auto-fill photos to target size). */

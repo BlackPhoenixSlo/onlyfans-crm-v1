@@ -48,8 +48,8 @@ from db.models import (
     ContentOffer, Fan, Message, created_at_text, parse_ts,
 )
 from automations import (_ghost, _hook_upsell, _sell_signal, _voice,
-                         pack_sender, rhythm, script_packs, starter_catalog,
-                         vault_meaning)
+                         pack_bundle, pack_sender, rhythm, script_packs,
+                         starter_catalog, vault_meaning)
 from automations._common import load_voice_blocks
 # The bound on the operator's typing-pace knob. Read from the engine rather than
 # retyped, so the API cannot advertise a maximum the send path would clamp away.
@@ -143,8 +143,6 @@ _INT_KNOBS = {
     # position the planner refuses forever (the 2026-07-31 value shape).
     "gather_close_price_cents": (300, 20_000),
     "gather_close_count": (2, 10),
-    "sell_bundle_min_photos": (2, 5),
-    "sell_bundle_max_photos": (2, 10),
 }
 
 # Float-valued knobs (ladder aggressiveness). Clamped to sane ranges: the ceiling
@@ -586,8 +584,8 @@ def _validate_cfg(cfg: dict) -> dict:
         out["vault_meaning_model"] = _vmm
     if "sell_bundle" in cfg and cfg["sell_bundle"] is not None:
         _sb = str(cfg["sell_bundle"]).strip().lower()
-        if _sb not in pack_sender.SELL_BUNDLES:
-            raise HTTPException(422, f"sell_bundle must be one of {pack_sender.SELL_BUNDLES}")
+        if _sb not in pack_bundle.SELL_BUNDLES:
+            raise HTTPException(422, f"sell_bundle must be one of {pack_bundle.SELL_BUNDLES}")
         out["sell_bundle"] = _sb
     if "sell_nearest" in cfg and cfg["sell_nearest"] is not None:
         _sn = str(cfg["sell_nearest"]).strip().lower()
@@ -726,10 +724,28 @@ def _validate_cfg(cfg: dict) -> dict:
     # `hi = max(lo, hi)` at read time, and THAT is what keeps `randrange` from being
     # handed a negative width inside the candidate loop.
     for _lo_k, _hi_k in (("rhythm_stepout_min_exchanges", "rhythm_stepout_max_exchanges"),
-                         ("rhythm_stepout_min_minutes", "rhythm_stepout_max_minutes"),
-                         ("sell_bundle_min_photos", "sell_bundle_max_photos")):
+                         ("rhythm_stepout_min_minutes", "rhythm_stepout_max_minutes")):
         if _lo_k in out and _hi_k in out and out[_lo_k] > out[_hi_k]:
             raise HTTPException(422, f"{_lo_k} must be <= {_hi_k}")
+    for _bk, (_blo, _bhi) in (
+        ("sell_bundle_min_photos", pack_bundle.BUNDLE_MIN_PHOTOS_RANGE),
+        ("sell_bundle_max_photos", pack_bundle.BUNDLE_MAX_PHOTOS_RANGE),
+    ):
+        if _bk in cfg and cfg[_bk] is not None:
+            try:
+                _bv = int(cfg[_bk])
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"{_bk} must be a number")
+            if not (_blo <= _bv <= _bhi):
+                raise HTTPException(422, f"{_bk} must be between {_blo} and {_bhi}")
+            out[_bk] = _bv
+    if "sell_bundle_min_photos" in out or "sell_bundle_max_photos" in out:
+        _eff_lo = out.get("sell_bundle_min_photos",
+                          _AI_CHATTER_DEFAULTS["sell_bundle_min_photos"])
+        _eff_hi = out.get("sell_bundle_max_photos",
+                          _AI_CHATTER_DEFAULTS["sell_bundle_max_photos"])
+        if _eff_lo > _eff_hi:
+            raise HTTPException(422, "sell_bundle_min_photos must be <= sell_bundle_max_photos")
     ml = cfg.get("msg_limits_by_signal")
     if ml is not None:
         if not isinstance(ml, dict):

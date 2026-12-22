@@ -147,8 +147,7 @@ async def _values_for(account_id: str, media: list[int]) -> dict[int, int]:
 
 
 async def compose_by_value(account_id: str, avail_ids: list[int],
-                           target_cents: int, *,
-                           desired_count: int | None = None) -> tuple[list[int], int]:
+                           target_cents: int) -> tuple[list[int], int]:
     """Fill `target_cents` with real content, then pad toward the soft target.
 
     Returns `(media, value_cents)`. `value_cents` may be LESS than the target —
@@ -163,11 +162,6 @@ async def compose_by_value(account_id: str, avail_ids: list[int],
          Filler never raises the price; it raises the count toward 7.
     """
     values = await _values_for(account_id, avail_ids)
-    if desired_count is not None:
-        cap_n = max(1, min(int(desired_count), MAX_ITEMS))
-        chosen = list(avail_ids[:cap_n])
-        total = sum(values.get(m, 0) for m in chosen)
-        return chosen, total
     kinds_by_id = await content_resolver.kind_of(account_id, avail_ids)
     payoff = [m for m in avail_ids if values.get(m, 0) > FILLER_MAX_CENTS]
     filler = [m for m in avail_ids if values.get(m, 0) <= FILLER_MAX_CENTS]
@@ -489,15 +483,25 @@ async def ladder_context(account_id: str, fan_id: int) -> LadderCtx:
                      misses=await unbought_since_last_paid(account_id, fan_id))
 
 
+async def _slice_exact(account_id: str, avail_ids: list[int],
+                       desired_count: int) -> tuple[list[int], int]:
+    """Take the exact pre-composed bundle slice and compute its rate-card value."""
+    cap_n = max(1, min(int(desired_count), MAX_ITEMS))
+    chosen = list(avail_ids[:cap_n])
+    values = await _values_for(account_id, chosen)
+    return chosen, sum(values.get(m, 0) for m in chosen)
+
+
 def veto_to_shelf(px_cents: int, avail: int) -> int:
     """The shelf's honest ceiling: a price it cannot fill drops to what it can.
 
     A pack the shelf cannot cover is never discounted into existence at the
     original count — it is priced at what is actually there, or refused.
+    Strictly monotonic: never raises a softened rung above `px_cents`.
     """
     if avail >= clamp_count(px_cents):
         return px_cents
-    return max(upsell.OF_PRICE_FLOOR_CENTS, avail * CENTS_PER_ITEM)
+    return min(px_cents, max(upsell.OF_PRICE_FLOOR_CENTS, avail * CENTS_PER_ITEM))
 
 
 def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int,
@@ -559,9 +563,14 @@ async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
     if quote is None:
         return None
     cap, _tier = bounds_for(max_paid)
+    if desired_count is not None:
+        media, value = await _slice_exact(account_id, avail_ids, desired_count)
+        if len(media) < min_items:
+            return None
+        px = veto_to_shelf(min(int(quote.price_cents), cap), len(media))
+        return px, media, value
     px = veto_to_shelf(min(int(quote.price_cents), cap), avail)
-    media, value = await compose_by_value(account_id, avail_ids, px,
-                                          desired_count=desired_count)
+    media, value = await compose_by_value(account_id, avail_ids, px)
     return px, media, value
 
 
@@ -665,16 +674,18 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
     avail = len(avail_ids)
     ctx = await ladder_context(account_id, fan_id)
     if desired_count is not None:
-        media, value = await compose_by_value(
-            account_id, avail_ids, 0, desired_count=desired_count,
-        )
+        media, value = await _slice_exact(account_id, avail_ids, desired_count)
         if len(media) < min_items:
             return None
         pack_has_video = await has_moving_media(account_id, media)
-        # Value-equivalent shelf depth prevents 3-4 explicit photos ($30-40 worth)
-        # from being vetoed down to $10 by the legacy flat $5/item count rule.
-        value_equiv = max(len(media), value // CENTS_PER_ITEM)
-        px = ladder_price(ctx, has_video=pack_has_video, avail=value_equiv,
+        # Under MIN_ITEMS (e.g. an explicit "2 pics" ask), bind to raw count so
+        # few-item packs can never inflate past the ticket-06 ceiling; at >= MIN_ITEMS,
+        # use value-equivalent depth so 3-4 explicit photos aren't vetoed down to $10.
+        shelf_depth = (
+            len(media) if len(media) < MIN_ITEMS
+            else max(len(media), value // CENTS_PER_ITEM)
+        )
+        px = ladder_price(ctx, has_video=pack_has_video, avail=shelf_depth,
                           min_items=min_items)
         if px is None:
             return None

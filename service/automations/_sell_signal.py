@@ -103,6 +103,7 @@ TEASE_SELL_RATE = 0.33
 # The colon carries the discrimination, exactly as it does for `STICKER:` — "sell"
 # is an ordinary word in a real body ("i sell customs"), "SELL:" is not.
 _MARKER_RE = protocol_marker_re(r"SELL[ \t]*:")
+_JEV_HINT_ECHO_RE = re.compile(r"(?im)^[^\n]*BUY INTENT HINT\s*\(Jev\)[^\n]*(?:\n|$)")
 
 # Wrapper punctuation + sentence enders the model dresses a marker in.
 _TAIL_TRIM = "*_~`\"'()[]{}.!, "
@@ -128,15 +129,18 @@ def parse(raw: str) -> tuple[str, bool]:
 
     Strips EVERY occurrence, not just the first: the audit that produced
     `_markers` found models emitting a marker inline, mid-sentence, and twice.
-    Text before a marker survives — both known leaks carried real fan-facing words
-    ahead of the marker — and the marker runs to end of line.
+    Also strips any echoed `BUY INTENT HINT (Jev)` advisory line so internal
+    prompt text can never reach an OF DM.
     """
     if not raw:
         return raw or "", False
-    hits = list(_MARKER_RE.finditer(raw))
+    # Strip echoed Jev advisory lines BEFORE marker scanning so an echoed
+    # example containing `SELL: yes` never creates a false positive either.
+    scrubbed = _JEV_HINT_ECHO_RE.sub("", raw)
+    hits = list(_MARKER_RE.finditer(scrubbed))
     if not hits:
-        return raw, False
-    clean = _MARKER_RE.sub("", raw)
+        return (scrubbed.strip() if scrubbed != raw else raw), False
+    clean = _MARKER_RE.sub("", scrubbed)
     # A tail of "yes"/"true" is the protocol; anything else is the model narrating
     # ("SELL: I shouldn't"), which is not a yes. The tail is stripped of the
     # markdown/roleplay dressing models wrap markers in — `*SELL: yes*` reaches

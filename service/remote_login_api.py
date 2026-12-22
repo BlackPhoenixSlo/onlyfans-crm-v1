@@ -83,12 +83,22 @@ class _StartBody(BaseModel):
     password: str
     proxy_label: str | None = Field(None, description="Registry label of the proxy to route through")
     proxy: str | None = Field(None, description="Inline proxy line to upsert + use (alternative to proxy_label)")
+    backend: str = Field(
+        remote_login.BACKEND_LOCAL,
+        description='Browser backend: "local" (bundled headless Chromium, default) '
+                    'or "browserbase" (remote Chromium over CDP, egressing via the proxy)',
+    )
 
 
 @router.post("/admin/login/remote/start")
 def remote_login_start(body: _StartBody = Body(...)) -> dict:
     if not body.email or not body.password:
         raise HTTPException(status_code=400, detail="email and password are required")
+    if body.backend not in remote_login.BACKENDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown backend {body.backend!r} (expected one of {remote_login.BACKENDS})",
+        )
 
     principal = _principal()
     # Resolve the proxy: inline line upserts into the registry first.
@@ -110,6 +120,7 @@ def remote_login_start(body: _StartBody = Body(...)) -> dict:
         job = remote_login.start_login(
             email=body.email, password=body.password,
             proxy_label=label, proxy_url=proxy_url, principal=principal,
+            backend=body.backend,
         )
     except remote_login.RemoteLoginConflict as e:
         raise HTTPException(status_code=409, detail=str(e))

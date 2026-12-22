@@ -114,6 +114,20 @@ async def _live_media(account_id: str, media: list[int] | set[int]) -> set[int]:
         )).scalars().all()}
 
 
+async def _blocked_media(account_id: str, media: list[int] | set[int]) -> set[int]:
+    """Ids marked blocked_drm in the vault mirror (must never ship on a priced ask)."""
+    ids = sorted({int(m) for m in media})
+    if not ids:
+        return set()
+    async with get_session() as s:
+        return {int(m) for m in (await s.execute(
+            select(VaultItem.media_id).where(
+                VaultItem.account_id == str(account_id),
+                VaultItem.media_id.in_(ids),
+                VaultItem.describe_status == "blocked_drm")
+        )).scalars().all()}
+
+
 async def audit_pack(account_id: str, category: str, rung: str,
                      media: list[int], previews: list[int]) -> list[str]:
     """Four set rules plus freshness. Returns the violations; empty is a pass.
@@ -193,6 +207,10 @@ async def audit_ask(account_id: str, media: list[int], claim: Claim,
     dead = [m for m in media if m not in live]
     if dead:
         bad.append(f"{len(dead)} dead media: {dead[:4]}")
+
+    blocked = await _blocked_media(account_id, media)
+    if blocked:
+        bad.append(f"{len(blocked)} blocked_drm media: {sorted(blocked)[:4]}")
 
     if not company:
         solo = set(await content_resolver.solo_only(account_id, media))

@@ -33,6 +33,7 @@ export default function RemoteLoginCard() {
   const [password, setPassword] = useState("");
   const [proxyLabel, setProxyLabel] = useState("");
   const [proxyLine, setProxyLine] = useState("");
+  const [backend, setBackend] = useState<"local" | "browserbase">("local");
   const [jobId, setJobId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -44,7 +45,7 @@ export default function RemoteLoginCard() {
 
   const startM = useMutation<RemoteJobStatus, RelayError, void>({
     mutationFn: () => {
-      const body: Record<string, unknown> = { email: email.trim(), password };
+      const body: Record<string, unknown> = { email: email.trim(), password, backend };
       if (proxyLabel === PASTE_NEW) body.proxy = proxyLine.trim();
       else if (proxyLabel) body.proxy_label = proxyLabel;
       return relay.post<RemoteJobStatus>("/admin/login/remote/start", body);
@@ -114,6 +115,18 @@ export default function RemoteLoginCard() {
             onChange={(e) => setProxyLine(e.target.value)}
           />
         )}
+      </div>
+
+      <div>
+        <label className="block text-xs text-fg-dim mb-1">Browser backend</label>
+        <select
+          value={backend}
+          onChange={(e) => setBackend(e.target.value as "local" | "browserbase")}
+          className="w-full bg-bg border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent"
+        >
+          <option value="local">Local headless Chromium (on the server)</option>
+          <option value="browserbase">Browserbase (remote Chromium, egress via proxy)</option>
+        </select>
       </div>
 
       {err && <div className="text-err text-sm whitespace-pre-wrap">{err}</div>}

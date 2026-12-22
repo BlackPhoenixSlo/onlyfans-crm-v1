@@ -218,25 +218,51 @@ class Turn:
     #
     # Defaults False, so every existing caller and every test gets today's verdict.
     model_says_ask: bool = False
-    # 🔔 THE THIRD READER, and the only one that is a STRING. `_sell_signal.wide_ask`
-    # — "price" when he asked what it costs, "affirmation" when he said yes to an
-    # offer we ourselves just made. Set by the ENGINE, never derived from the text
-    # here, and that asymmetry is the design: `welcome_chatter_for_info` calls
-    # `sell` unconditionally (`is_ask` is its entire trigger), so a reader the lane
-    # derived itself would arm the info-gather opener — whose own prompt says not to
-    # offer content — on a bare "yes". An engine opts in by stamping; welcome does
-    # not stamp. No engine-name checks live in this module.
+    # 🔔 THE THIRD READER, and the only one that is a STRING. Holds either
+    # `_sell_signal.wide_ask` ("price" / "affirmation" / "tease" — stamped by
+    # ai_chatter/autoreply only; welcome_chatter_for_info never stamps regex
+    # wide_ask) OR Jev advisory provenance ("jev:wants_content" / "jev:price" /
+    # "jev:says_yes_to_offer") when Jev spotted intent AND the chat LLM chose
+    # `SELL: yes`. Set by the engine via `JevAdvice`, never derived inside the
+    # lane from text.
     #
     # It is also the `via=` on every line this turn logs, and what tells `qualify`
-    # his one-word answer is substantive. Defaults None: today's verdict.
+    # his short answer is substantive. Defaults None: today's verdict.
     wide_ask: str | None = None
-    jev_ask: str | None = None
 
 
 def _via(turn: Turn) -> str:
     """` via=price|affirmation|jev:...` for a turn a widened or Jev reader armed."""
-    tag = turn.wide_ask or turn.jev_ask
-    return f" via={tag}" if tag else ""
+    return f" via={turn.wide_ask}" if turn.wide_ask else ""
+
+
+@dataclasses.dataclass(frozen=True)
+class JevAdvice:
+    """Advisory buying-intent verdict from Jev, shared across all chat engines."""
+    armed: bool = False
+    via: str | None = None
+    hint: str = ""
+
+    def via_if(self, model_says_ask: bool) -> str | None:
+        return self.via if (self.armed and model_says_ask) else None
+
+    def with_wide(self, wide: str | None, model_says_ask: bool) -> str | None:
+        return wide or self.via_if(model_says_ask)
+
+    def turn(self, *, text: str, at: datetime | None = None,
+             our_last_at: datetime | None = None,
+             fan_spoke_last: bool = True, lang: str = "en",
+             model_says_ask: bool = False,
+             wide_ask: str | None = None) -> Turn:
+        return Turn(
+            text=text, at=at, our_last_at=our_last_at,
+            fan_spoke_last=fan_spoke_last, lang=lang,
+            model_says_ask=model_says_ask,
+            wide_ask=self.with_wide(wide_ask, model_says_ask),
+        )
+
+
+NO_ADVICE = JevAdvice()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -414,8 +440,7 @@ class SellLane:
         decided it (see the field), so this is the stamp, not a second derivation."""
         return (_language.is_content_ask(turn.text, turn.lang)
                 or bool(turn.model_says_ask)
-                or bool(turn.wide_ask)
-                or bool(turn.jev_ask))
+                or bool(turn.wide_ask))
 
     def wide_ask(self, text: str | None, our_last: str | None, *,
                  lang: str = "en", fan_id: int = 0) -> str | None:
@@ -445,22 +470,28 @@ class SellLane:
             text, our_last, lang=lang, seed=f"{self.account_id}:{fan_id}",
             tease_rate=_sell_signal.clamp_rate(self.cfg.get("tease_sell_rate")))
 
-    async def jev_ask(self, fan_id: int, text: str | None, history=None, *,
-                      at: datetime | None = None,
-                      already_ask: bool = False,
-                      pending_offer: str | None = None) -> str | None:
-        """Jev (`jev-1.14.0`) buy/image-ask check. Runs only when enabled, the lane
-        is armed, and cheaper regex/wide_ask detectors did not already fire."""
-        if already_ask or not (self.on and self.cfg.get("jev_ask_enabled")):
-            return None
+    async def advise(self, fan_id: int, text: str | None, history=None, *,
+                     at: datetime | None = None,
+                     already_ask: bool = False,
+                     blocked: bool = False) -> JevAdvice:
+        """Run Jev (`jev-1.14.0`) buy/image-ask check and return a typed advisory.
+
+        Short-circuits when disabled, lane is off, blocked, or cheaper regex /
+        wide_ask detectors already fired.
+        """
+        if already_ask or blocked or not (self.on and self.cfg.get("jev_ask_enabled")):
+            return NO_ADVICE
         if not (text or "").strip():
-            return None
+            return NO_ADVICE
         threshold = float(self.cfg.get("jev_ask_threshold") or _jev_ask.DEFAULT_THRESHOLD)
         res = await _jev_ask.check(
             self.account_id, fan_id, text, history,
-            at=at, pending_offer=pending_offer, threshold=threshold,
+            at=at, threshold=threshold,
         )
-        return f"jev:{res.via}" if res.hit and res.via else None
+        if not (res.hit and res.via):
+            return NO_ADVICE
+        via = f"jev:{res.via}"
+        return JevAdvice(armed=True, via=via, hint=_jev_ask.prompt_hint(via))
 
     @property
     def stats(self) -> dict:
@@ -643,7 +674,7 @@ class SellLane:
             # skip every one of them. Here the bar is satisfied and the rest of the
             # gate still runs — which the "provenance never lifts a brake" case
             # pins, because the first draft of this DID skip the burst cap.
-            inbound_qualifies=bool(turn.wide_ask or turn.jev_ask),
+            inbound_qualifies=bool(turn.wide_ask),
         ), now)
         if not ok and pull and why in _PULL_LIFTS:
             log.info("sell_lane explicit-ask lifts %s engine=%s account=%s fan=%s",

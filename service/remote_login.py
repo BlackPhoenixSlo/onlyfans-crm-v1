@@ -37,16 +37,35 @@ capture_session_proxy. The API router degrades gracefully if they're absent.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 log = logging.getLogger("of-relay.remote-login")
+
+# ── Browser backends ────────────────────────────────────────────────────────
+#   "local"       — bundled headless Chromium on this host (the default; what
+#                   Part C shipped). No CDP risk beyond the screencast session.
+#   "browserbase" — a remote Browserbase-hosted Chromium driven over CDP via
+#                   connect_over_cdp. The account's per-account proxy is passed
+#                   as Browserbase's EXTERNAL egress so the one-egress invariant
+#                   holds. EVERYTHING after the browser handle is obtained —
+#                   screencast, input replay, challenge/OTP, harvest+persist — is
+#                   the SAME shared path; only acquisition/teardown differs.
+BACKEND_LOCAL = "local"
+BACKEND_BROWSERBASE = "browserbase"
+BACKENDS = (BACKEND_LOCAL, BACKEND_BROWSERBASE)
+
+BROWSERBASE_SESSIONS_URL = "https://api.browserbase.com/v1/sessions"
+BB_CREATE_TIMEOUT_S = 30
 
 # ── State machine ──────────────────────────────────────────────────────────
 #   starting → typing → [challenge ↔ typing] → [otp → typing] →
@@ -201,9 +220,15 @@ def _register(job: RemoteLoginJob, conflict_key: Callable[[RemoteLoginJob], bool
 # ── Public entry points ────────────────────────────────────────────────────
 
 def start_login(*, email: str, password: str, proxy_label: str, proxy_url: str,
-                principal: str | None) -> RemoteLoginJob:
+                principal: str | None, backend: str = BACKEND_LOCAL) -> RemoteLoginJob:
     """Begin a served browser login. Returns the created job (one live job per
-    email). The password is handed to the worker thread and never stored."""
+    email). The password is handed to the worker thread and never stored.
+
+    `backend` selects where the browser runs ("local" bundled Chromium — the
+    default so existing callers are unaffected — or "browserbase" over CDP). The
+    drive/persist/screencast path is identical for both; see `_serve`."""
+    if backend not in BACKENDS:
+        raise ValueError(f"unknown backend {backend!r} (expected one of {BACKENDS})")
     now = time.time()
     job = RemoteLoginJob(
         id=uuid.uuid4().hex, kind="login", email=email, proxy_label=proxy_label,
@@ -212,7 +237,7 @@ def start_login(*, email: str, password: str, proxy_label: str, proxy_url: str,
     )
     _register(job, lambda j: j.kind == "login" and j.email == email)
     t = threading.Thread(
-        target=_run_login, args=(job, password, proxy_url),
+        target=_run_login, args=(job, password, proxy_url, backend),
         name=f"remote-login-{job.id[:8]}", daemon=True,
     )
     job._thread = t
@@ -263,66 +288,187 @@ class _Cancelled(Exception):
     pass
 
 
-def _run_login(job: RemoteLoginJob, password: str, proxy_url: str) -> None:
+def _run_login(job: RemoteLoginJob, password: str, proxy_url: str,
+               backend: str = BACKEND_LOCAL) -> None:
+    def _body(page, context) -> None:
+        job.set_state(STATE_TYPING, "entering credentials")
+        _type_credentials(page, job.email or "", password)
+        _drive_until_logged_in(job, page, context)
+        _capture_and_persist(job, page, context, proxy_url)
+
+    _serve(job, backend=backend, proxy_url=proxy_url, account_hint=None,
+           secret=password, body=_body)
+
+
+def _run_refresh(job: RemoteLoginJob, proxy_url: str,
+                 backend: str = BACKEND_LOCAL) -> None:
     import capture_session_proxy as cap
-    from playwright.sync_api import sync_playwright
+
+    def _body(page, context) -> None:
+        ok, _uid = cap._logged_in(context)
+        if not ok:
+            # Give a brief window for a mid-refresh challenge, which the human
+            # can clear through the popup, before giving up.
+            job.set_state(STATE_CHALLENGE, "profile needs re-verification")
+            _drive_until_logged_in(job, page, context)
+        _capture_and_persist(job, page, context, proxy_url)
+
+    # secret=None: scrub still runs (cookie values may surface in an error).
+    _serve(job, backend=backend, proxy_url=proxy_url, account_hint=job.account_id,
+           secret=None, body=_body)
+
+
+# ── Shared serve path (backend-agnostic) ─────────────────────────────────────
+
+def _serve(job: RemoteLoginJob, *, backend: str, proxy_url: str,
+           account_hint: str | None, secret: str | None,
+           body: Callable[[Any, Any], None]) -> None:
+    """Open the selected backend, attach the JPEG screencast, run `body(page,
+    context)`, then tear everything down — with the one scrubbed try/except that
+    guards every served job.
+
+    This is the single place the drive loop lives: `body` (login types+drives,
+    refresh checks+drives) and everything it calls — `_drive_until_logged_in`,
+    `_capture_and_persist`, the screencast — are IDENTICAL across backends. The
+    ONLY backend-specific code is how `(context, page)` are obtained and closed,
+    which lives entirely inside `_open_backend`."""
     try:
-        with sync_playwright() as p:
-            context, page, _profile = cap.launch_context(
-                p, proxy_url, proxy_label=job.proxy_label,
-                account_hint=None, headless=True,
-            )
+        with _open_backend(backend, job, proxy_url, account_hint) as (context, page):
             cdp = _start_screencast(job, context, page)
             try:
-                job.set_state(STATE_TYPING, "entering credentials")
-                _type_credentials(page, job.email or "", password)
-                uid = _drive_until_logged_in(job, page, context)
-                _capture_and_persist(job, page, context, proxy_url)
+                body(page, context)
             finally:
                 _stop_screencast(cdp)
-                try:
-                    context.close()
-                except Exception:
-                    pass
     except _Cancelled:
         job.set_state(STATE_CANCELLED, "cancelled")
     except Exception as e:  # noqa: BLE001
-        msg = scrub(f"{type(e).__name__}: {e}", password)
-        log.warning("remote login %s failed: %s", job.id, msg)
+        msg = scrub(f"{type(e).__name__}: {e}", secret)
+        log.warning("remote %s %s failed: %s", job.kind, job.id, msg)
         job.fail(msg)
 
 
-def _run_refresh(job: RemoteLoginJob, proxy_url: str) -> None:
+def _open_backend(backend: str, job: RemoteLoginJob, proxy_url: str,
+                  account_hint: str | None):
+    if backend == BACKEND_BROWSERBASE:
+        return _browserbase_backend(job, proxy_url)
+    return _local_backend(job, proxy_url, account_hint)
+
+
+@contextmanager
+def _local_backend(job: RemoteLoginJob, proxy_url: str, account_hint: str | None):
+    """Bundled headless Chromium on this host, routed through the per-account
+    proxy — the original Part C launcher. Yields `(context, page)`."""
     import capture_session_proxy as cap
     from playwright.sync_api import sync_playwright
-    try:
-        with sync_playwright() as p:
-            context, page, _profile = cap.launch_context(
-                p, proxy_url, proxy_label=job.proxy_label,
-                account_hint=job.account_id, headless=True,
-            )
-            cdp = _start_screencast(job, context, page)
+    with sync_playwright() as p:
+        context, page, _profile = cap.launch_context(
+            p, proxy_url, proxy_label=job.proxy_label,
+            account_hint=account_hint, headless=True,
+        )
+        try:
+            yield context, page
+        finally:
             try:
-                ok, _uid = cap._logged_in(context)
-                if not ok:
-                    # Give a brief window for a mid-refresh challenge, which the
-                    # human can clear through the popup, before giving up.
-                    job.set_state(STATE_CHALLENGE, "profile needs re-verification")
-                    _drive_until_logged_in(job, page, context)
-                _capture_and_persist(job, page, context, proxy_url)
-            finally:
-                _stop_screencast(cdp)
-                try:
-                    context.close()
-                except Exception:
-                    pass
-    except _Cancelled:
-        job.set_state(STATE_CANCELLED, "cancelled")
-    except Exception as e:  # noqa: BLE001
-        # Scrub in case a live cookie value surfaced in the exception string.
-        msg = scrub(f"{type(e).__name__}: {e}", None)
-        log.warning("remote refresh %s failed: %s", job.id, msg)
-        job.fail(msg)
+                context.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@contextmanager
+def _browserbase_backend(job: RemoteLoginJob, proxy_url: str):
+    """A remote Browserbase-hosted Chromium, driven over CDP. The account's
+    per-account proxy is the session's EXTERNAL egress (one egress). Yields
+    `(context, page)`; there is NO persistent profile dir for this backend.
+
+    `_bb_create_session` raises loudly (surfaced by `_serve` as a job error)
+    when the proxy is missing, the env is unset, or Browserbase refuses the
+    external proxy — never a silent fall back to Browserbase's own IP."""
+    from playwright.sync_api import sync_playwright
+    session = _bb_create_session(proxy_url)
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(session["connectUrl"])
+        try:
+            context = browser.contexts[0]
+            page = context.pages[0] if context.pages else context.new_page()
+            yield context, page
+        finally:
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# ── Browserbase session-create (raw HTTP; injectable for tests) ──────────────
+
+def _bb_env() -> tuple[str, str]:
+    """Read + require the Browserbase credentials from the environment. The
+    project id is inferable from the key server-side, but this prototype passes
+    it explicitly, so both are mandatory. Never logged."""
+    api_key = os.environ.get("BROWSERBASE_API_KEY")
+    project_id = os.environ.get("BROWSERBASE_PROJECT_ID")
+    if not api_key:
+        raise RuntimeError("BROWSERBASE_API_KEY is not set — cannot start a Browserbase login")
+    if not project_id:
+        raise RuntimeError("BROWSERBASE_PROJECT_ID is not set — cannot start a Browserbase login")
+    return api_key, project_id
+
+
+def _bb_session_payload(proxy_url: str | None, project_id: str) -> dict[str, Any]:
+    """Build the Browserbase create-session body.
+
+    The account's per-account proxy is passed as an EXTERNAL (bring-your-own)
+    proxy so the remote Chromium egresses from the SAME IP the session is minted
+    on (one egress). Browserbase validates it at create time and refuses the
+    session if it can't route — surfaced as a loud job failure, never a silent
+    fall back to Browserbase's own IP. Automated captcha solving is DISABLED (it
+    is ON by default): a human solves every challenge through the screencast.
+
+    The proxy is split into {server, username, password} by reusing the capture
+    module's parser — `server` is scheme+host+port only, credentials ride in the
+    separate fields (NOT jammed into the URL), exactly as Browserbase wants."""
+    if not proxy_url:
+        raise RuntimeError(
+            "browserbase backend requires the account's proxy for one-egress — "
+            "none supplied; refusing to run proxyless")
+    import capture_session_proxy as cap
+    proxy_cfg = cap._parse_proxy(proxy_url)  # {server, [username], [password]}
+    return {
+        "projectId": project_id,
+        "proxies": [{"type": "external", **proxy_cfg}],
+        "browserSettings": {"solveCaptchas": False},
+    }
+
+
+def _bb_create_session(proxy_url: str | None) -> dict[str, Any]:
+    """POST a create-session to Browserbase and return the parsed JSON (which
+    must carry `connectUrl`). Uses stdlib urllib to keep the prototype
+    dependency-light. Tests monkeypatch this symbol to fake the session WITHOUT
+    touching the network."""
+    import urllib.error
+    import urllib.request
+
+    api_key, project_id = _bb_env()
+    payload = _bb_session_payload(proxy_url, project_id)
+    req = urllib.request.Request(
+        BROWSERBASE_SESSIONS_URL,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"X-BB-API-Key": api_key, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=BB_CREATE_TIMEOUT_S) as r:
+            session = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        # Browserbase returns the proxy-bind / validation error here — surface
+        # its body (never the request, which would echo the proxy password).
+        detail = e.read().decode(errors="replace")[:300]
+        raise RuntimeError(
+            f"Browserbase session-create failed (HTTP {e.code}): {detail}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Browserbase session-create failed: {e.reason}") from None
+    if not session.get("connectUrl"):
+        raise RuntimeError("Browserbase session-create returned no connectUrl")
+    return session
 
 
 # ── Screencast (CDP) ───────────────────────────────────────────────────────

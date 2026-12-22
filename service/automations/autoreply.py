@@ -52,7 +52,6 @@ from . import _language
 # 🚫 no `_pins` import — pins unwired 2026-08-15, ruling in `_pins.py`'s docstring.
 from . import _customs
 from . import _voice  # whose voice this account writes in (NULL → 'her')
-from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (ARMED, OR)
 from . import sell_lane  # THE gate every priced send passes through
 from attribution import write_outbound_attribution
@@ -163,8 +162,7 @@ async def _load_config(account_id: str) -> dict | None:
 
 def _sell_turn(last_in: str, at: datetime | None, lang: str, *,
                model_says_ask: bool = False,
-               wide_ask: str | None = None,
-               jev_ask: str | None = None) -> sell_lane.Turn:
+               wide_ask: str | None = None) -> sell_lane.Turn:
     """His side of this turn, as the seller reads it.
 
     ONE place, because `run` now has TWO sale moments — the regex one before the
@@ -178,8 +176,7 @@ def _sell_turn(last_in: str, at: datetime | None, lang: str, *,
     (`our_last_at` staying unset is also why the widened readers key on the TEXT of
     our last message and never on its age — see `_sell_signal`.)"""
     return sell_lane.Turn(text=last_in, at=at, lang=lang,
-                          model_says_ask=model_says_ask, wide_ask=wide_ask,
-                          jev_ask=jev_ask)
+                          model_says_ask=model_says_ask, wide_ask=wide_ask)
 
 
 def _in_quiet_hours(cfg: dict, now: datetime) -> bool:
@@ -717,12 +714,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _wide = (None if ai_chatter_owns else
                      lane.wide_ask(last_in, _sell_signal.last_outbound(history),
                                    lang=fan_lang, fan_id=fid))
-            _jev = None
             vault_ask = content_ask or bool(_wide)
-            if not ai_chatter_owns and not vault_ask:
-                # Jev advises the reply LLM instead of bypassing it; the LLM
-                # decides whether to emit `SELL: yes` and attach a vault PPV.
-                _jev = await lane.jev_ask(fid, last_in, history, at=inbound_at)
+            _jev_adv = await lane.advise(
+                fid, last_in, history, at=inbound_at,
+                already_ask=vault_ask, blocked=ai_chatter_owns,
+            )
 
             if client is None:
                 try:
@@ -745,15 +741,30 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # he typed, not that plus "so what are u up to") and COUNTS as a send:
             # `sent` is what `max_sends` bounds, so a sale that skipped it would let
             # one run ship its whole reply budget plus unbounded priced PPVs.
+            async def _on_sale_sent(*, stamp_state: bool) -> None:
+                nonlocal sent_ok
+                sent_ok = True   # a priced send IS a send: keep the lease to TTL
+                if stamp_state and not dry_run:
+                    await _save_state(account_id, fid, spell_inbound_at=spell_anchor,
+                                      nudges_sent=nudges + 1,
+                                      last_nudge_at=datetime.utcnow())
+
+            async def _sell_and_record(turn: sell_lane.Turn, *, stamp_state: bool) -> bool:
+                nonlocal sent
+                if sent >= max_sends:
+                    return False
+                if not await lane.sell(client, fid, turn, fan=f, dry_run=dry_run):
+                    return False
+                sent += 1
+                await _on_sale_sent(stamp_state=stamp_state)
+                return True
+
             if vault_ask and await lane.sell(
                     client, fid, _sell_turn(last_in, inbound_at, fan_lang,
                                             wide_ask=_wide),
                     fan=f, dry_run=dry_run):
                 sent += 1
-                sent_ok = True   # a priced send IS a send: keep the lease to TTL
-                await _save_state(account_id, fid, spell_inbound_at=spell_anchor,
-                                  nudges_sent=nudges + 1,
-                                  last_nudge_at=datetime.utcnow())
+                await _on_sale_sent(stamp_state=True)
                 continue
 
             style = random.choice(style_pool)
@@ -769,8 +780,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             msgs = _build_messages(persona, f, history, style, style_on=style_on,
                                    nonnative_on=nonnative_on, lang=fan_lang,
                                    content_ask=content_ask,
-                                   sell_signal=signal_on or bool(_jev),
-                                   jev_hint=_jev_ask.prompt_hint(_jev),
+                                   sell_signal=signal_on,
+                                   jev_hint=_jev_adv.hint,
                                    tip_ask_block=tip_ask_block,
                                    painful_on=painful_on, clock=clock_line(clock_tz),
                                    v=v,
@@ -799,11 +810,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # they are only comparable across engines if both log on the same event.
             # `record`, not `decide`: the OR is not what acts here (see below), and a
             # `decide` whose verdict is thrown away reads like a bug.
-            if signal_on or _jev:
+            if signal_on or _jev_adv.armed:
                 _sell_signal.record(regex_says=vault_ask, model_says=_model_ask,
                                     account_id=account_id, fan_id=fid,
-                                    engine=_PURPOSE, via=_wide or (_jev if _model_ask else None))
-            model_added_ask = (signal_on or bool(_jev)) and _model_ask and not vault_ask
+                                    engine=_PURPOSE,
+                                    via=_jev_adv.with_wide(_wide, _model_ask))
+            # `not vault_ask`: a regex/wide ask that lane.sell already refused
+            # above must not be re-attempted on the same turn.
+            model_added_ask = (signal_on or _jev_adv.armed) and _model_ask and not vault_ask
             # Deterministic floor under ONPLATFORM_GUARDRAIL: if the model still leaked
             # a number / off-platform handle / meetup arrangement, swap for a deflection.
             # The shared send chokepoint (_outbound): off-platform guard, then the
@@ -821,6 +835,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             if style_on and parts:
                 parts = _dedupe_lead_reaction(parts, [b for d, b in history if d == "out"])
             if not parts:
+                if (model_added_ask
+                        and (dry_run or await _fan_still_waiting(account_id, fid, inbound_at))
+                        and await _sell_and_record(
+                            _jev_adv.turn(text=last_in, at=inbound_at, lang=fan_lang,
+                                          model_says_ask=True),
+                            stamp_state=True)):
+                    continue
                 errors += 1
                 continue
             # Compliance word filter — before the nonnative/typo layers
@@ -910,15 +931,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # mean splitting the dry-run early-exit around the whole send block,
                 # which buys a diagnostic number at the price of the live path's
                 # shape. The live counters (`sold` / `sell_refused`) are unaffected.
-                # No `wide_ask` here, and it is not an omission: this branch runs
-                # only when `vault_ask` was False, which already means no widened
-                # reader fired on this turn.
-                if model_added_ask and await lane.sell(
-                        client, fid,
-                        _sell_turn(last_in, inbound_at, fan_lang,
-                                   model_says_ask=True, jev_ask=_jev),
-                        fan=f, dry_run=dry_run):
-                    sent += 1
+                # No regex `wide_ask` here (`vault_ask` was False); `JevAdvice.turn`
+                # stamps only `jev:*` provenance when Jev advised this turn.
+                if model_added_ask:
+                    await _sell_and_record(
+                        _jev_adv.turn(text=last_in, at=inbound_at, lang=fan_lang,
+                                      model_says_ask=True),
+                        stamp_state=False)
         finally:
             if not sent_ok:
                 await ax.release_fan_lease(account_id, fid)

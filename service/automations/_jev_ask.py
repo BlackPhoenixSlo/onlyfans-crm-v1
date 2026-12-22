@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import asyncio
+import hashlib
+import json
 import logging
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable
 
-import httpx
-
 import llm_client
-import llm_providers
+import llm_external
 from ._funnel_routing import strip_html
 
 log = logging.getLogger("of-relay.automation.jev_ask")
@@ -21,8 +21,7 @@ SYSTEM_ONE_PATH = "/v1/systemone"
 TIMEOUT_S = 4.0
 DEFAULT_THRESHOLD = 0.65
 
-_THRESHOLDS: dict[str, float] = {
-    "wants_content": DEFAULT_THRESHOLD,
+_FIXED_THRESHOLDS: dict[str, float] = {
     "price": 0.70,
     "says_yes_to_offer": 0.70,
 }
@@ -83,30 +82,42 @@ _QUESTIONS: dict[str, dict[str, Any]] = {
 _CACHE_MAX = 512
 _CACHE_TTL_S = 1800.0
 _WARN_COOLDOWN_S = 300.0
+_WARN_MAX = 256
+_BACKOFF_S = 60.0
+_BACKOFF_MAX = 128
 _THREAD_MAX = 10
 
 _HINT_LABELS: dict[str, str] = {
-    "jev:wants_content": "he subtly asked or hinted to see/get your content or body",
-    "jev:price": "he asked about a price or what content costs",
-    "jev:says_yes_to_offer": "he accepted or said yes to what you offered or teased",
+    "wants_content": "he subtly asked or hinted to see/get your content or body",
+    "price": "he asked about a price or what content costs",
+    "says_yes_to_offer": "he accepted or said yes to what you offered or teased",
 }
 
 
 def prompt_hint(via: str | None) -> str:
-    """Advisory note injected into the chat LLM's user turn when Jev spots buying intent."""
+    """Self-contained user-turn note injected when Jev spots buying intent.
+
+    Lives strictly in the user message so the account-wide system prompt stays
+    prefix-cache stable across turns.
+    """
     if not via:
         return ""
-    why = _HINT_LABELS.get(str(via), "he showed buying intent")
+    key = str(via).removeprefix("jev:")
+    why = _HINT_LABELS.get(key, "he showed buying intent")
     return (
         f"BUY INTENT HINT (Jev): {why}. "
         "YOU decide what fits the moment: if you want to sell him a matching vault PPV "
-        "with this reply, end with `SELL: yes` on its own final line (do NOT mention "
-        "prices or media counts — the PPV attaches separately); if it is better to tease, "
-        "chat, or hold off right now, reply normally without `SELL: yes`."
+        "with this reply, write your normal reply first and then add `SELL: yes` on its "
+        "own final line (stripped before sending — never mention prices or media counts, "
+        "the PPV attaches separately); if it is better to tease, chat, or hold off right "
+        "now, reply normally without `SELL: yes`."
     )
 
-_turn_cache: OrderedDict[tuple[str, int, str], tuple[float, "JevAskResult"]] = OrderedDict()
-_warn_last: dict[tuple[str, str], float] = {}
+
+# Cache stores raw numeric scores so threshold changes take effect immediately.
+_turn_cache: OrderedDict[tuple[str, int, str], tuple[float, dict[str, float], int]] = OrderedDict()
+_warn_last: OrderedDict[tuple[str, str], float] = OrderedDict()
+_backoff_until: OrderedDict[str, float] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -121,18 +132,31 @@ class JevAskResult:
 def clear_cache() -> None:
     _turn_cache.clear()
     _warn_last.clear()
+    _backoff_until.clear()
 
 
 def _clean(text: str | None, limit: int = 400) -> str:
     return " ".join(strip_html(str(text or "")).split())[:limit]
 
 
+def _bounded_set(d: OrderedDict, key: Any, val: Any, limit: int) -> None:
+    d[key] = val
+    d.move_to_end(key)
+    while len(d) > limit:
+        d.popitem(last=False)
+
+
 def _warn_throttled(account_id: str, kind: str, msg: str, *args: Any) -> None:
     now = time.monotonic()
     k = (str(account_id), kind)
-    if now - _warn_last.get(k, 0.0) >= _WARN_COOLDOWN_S:
-        _warn_last[k] = now
+    last = _warn_last.get(k)
+    if last is None or now - last >= _WARN_COOLDOWN_S:
+        _bounded_set(_warn_last, k, now, _WARN_MAX)
         log.warning(msg, *args)
+
+
+def _set_backoff(account_id: str) -> None:
+    _bounded_set(_backoff_until, str(account_id), time.monotonic() + _BACKOFF_S, _BACKOFF_MAX)
 
 
 def build_state(
@@ -171,8 +195,7 @@ def build_state(
 def _pick_hit(scores: dict[str, float], threshold: float) -> str | None:
     bars = {
         "wants_content": max(0.50, min(0.95, float(threshold))),
-        "price": _THRESHOLDS["price"],
-        "says_yes_to_offer": _THRESHOLDS["says_yes_to_offer"],
+        **_FIXED_THRESHOLDS,
     }
     best_q: str | None = None
     best_p = -1.0
@@ -184,54 +207,53 @@ def _pick_hit(scores: dict[str, float], threshold: float) -> str | None:
     return best_q
 
 
-async def _post_system_one(
-    api_key: str,
-    base_url: str,
-    state: dict[str, Any],
-    *,
-    model: str = MODEL,
-    timeout_s: float = TIMEOUT_S,
-) -> tuple[dict[str, float], int]:
-    url = f"{base_url.rstrip('/')}{SYSTEM_ONE_PATH}"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    payload = {"model": model, "state": state, "questions": _QUESTIONS}
-    t0 = time.perf_counter()
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = None
-        for attempt in range(2):
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                break
-            except (httpx.TimeoutException, httpx.TransportError):
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                raise
-    ms = int((time.perf_counter() - t0) * 1000)
-    if resp is None:
-        raise RuntimeError("no response from TypeSafe")
-    if resp.status_code >= 400:
-        raise llm_client.LLMHTTPError(
-            f"typesafe HTTP {resp.status_code}: {resp.text[:180]}",
-            status=resp.status_code,
-        )
-    data = resp.json()
-    answers = data.get("answers") or {}
+def _parse_scores(data: dict[str, Any]) -> dict[str, float]:
+    """Validate that every question returned a real numeric probability in [0, 1]."""
+    answers = data.get("answers")
+    if not isinstance(answers, dict):
+        raise ValueError("missing answers object")
     scores: dict[str, float] = {}
     for qid in _QUESTIONS:
         raw = answers.get(qid)
-        if isinstance(raw, dict) and raw.get("noul") is not None:
-            p = float(raw["noul"])
-            if 0.0 <= p <= 1.0:
-                scores[qid] = p
-    return scores, ms
+        if not isinstance(raw, dict):
+            raise ValueError(f"missing answer for {qid}")
+        val = raw.get("noul")
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"non-numeric noul for {qid}: {val!r}")
+        p = float(val)
+        if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+            raise ValueError(f"out-of-range noul for {qid}: {p!r}")
+        scores[qid] = p
+    return scores
+
+
+async def _post_system_one(
+    account_id: str,
+    fan_id: int,
+    state: dict[str, Any],
+) -> tuple[dict[str, float], int]:
+    payload = {"model": MODEL, "state": state, "questions": _QUESTIONS}
+    data, ms = await llm_external.post_external_json(
+        provider="typesafe",
+        path=SYSTEM_ONE_PATH,
+        payload=payload,
+        purpose="jev_ask",
+        account_id=str(account_id),
+        fan_id=int(fan_id),
+        model=MODEL,
+        timeout_s=TIMEOUT_S,
+        max_attempts=2,
+        est_millicents=20,
+    )
+    return _parse_scores(data), ms
+
+
+def _state_cache_key(state: dict[str, Any], at: datetime | None) -> str:
+    blob = json.dumps(state, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+    if at is not None:
+        return f"{at.isoformat(timespec='seconds')}|{digest}"
+    return digest
 
 
 async def check(
@@ -241,14 +263,13 @@ async def check(
     history: Iterable[Any] | None = None,
     *,
     at: datetime | None = None,
-    pending_offer: str | None = None,
     threshold: float = DEFAULT_THRESHOLD,
     use_cache: bool = True,
 ) -> JevAskResult:
     """Ask Jev (`jev-1.14.0`) whether this fan is asking or hinting for content/price/yes.
 
-    Never raises: missing key, 402 billing exhaustion, or transport failure degrades
-    to `JevAskResult(hit=False, error=...)` so normal chat and other detectors keep running.
+    Never raises: missing key, cap, 402 billing exhaustion, malformed answers, or
+    transport failure degrades to `JevAskResult(hit=False, error=...)`.
     """
     clean_text = _clean(fan_text, 500)
     if not clean_text:
@@ -256,45 +277,49 @@ async def check(
 
     aid = str(account_id)
     fid = int(fan_id)
-    tkey = (
-        f"{at.isoformat(timespec='seconds')}|{clean_text[:120]}"
-        if at is not None else clean_text[:200]
-    )
-    ckey = (aid, fid, tkey)
+    st = build_state(clean_text, history)
+    ckey = (aid, fid, _state_cache_key(st, at))
     now = time.monotonic()
     if use_cache:
         cached = _turn_cache.get(ckey)
         if cached is not None and now - cached[0] < _CACHE_TTL_S:
             _turn_cache.move_to_end(ckey)
-            return cached[1]
+            scores, ms = cached[1], cached[2]
+            via = _pick_hit(scores, threshold)
+            return JevAskResult(hit=via is not None, via=via, scores=scores, ms=ms)
 
-    prov = llm_providers.PROVIDERS.get("typesafe")
-    if prov is None:
-        return JevAskResult(hit=False, error="provider_unconfigured")
+    until = _backoff_until.get(aid)
+    if until is not None and now < until:
+        return JevAskResult(hit=False, error="backoff")
+
     try:
-        api_key = await llm_client._tenant_api_key(aid, prov, purpose="jev_ask")
-    except Exception as e:
+        scores, ms = await _post_system_one(aid, fid, st)
+    except llm_client.LLMConfigError as e:
         _warn_throttled(aid, "no_key", "jev_ask skipped account=%s: %s", aid, e)
+        _set_backoff(aid)
         return JevAskResult(hit=False, error=f"no_key:{e}")
-
-    st = build_state(clean_text, history, pending_offer=pending_offer)
-    try:
-        scores, ms = await _post_system_one(api_key, prov.base_url, st)
+    except llm_client.LLMCapExceeded as e:
+        _warn_throttled(aid, "cap", "jev_ask cap reached account=%s: %s", aid, e)
+        _set_backoff(aid)
+        return JevAskResult(hit=False, error="cap_exceeded")
     except llm_client.LLMHTTPError as e:
         kind = f"http_{e.status}"
         _warn_throttled(aid, kind, "jev_ask failed account=%s fan=%s: %s", aid, fid, e)
+        _set_backoff(aid)
         return JevAskResult(hit=False, error=str(e)[:200])
+    except ValueError as e:
+        _warn_throttled(aid, "malformed", "jev_ask malformed response account=%s fan=%s: %s", aid, fid, e)
+        return JevAskResult(hit=False, error=f"malformed:{e}"[:200])
     except Exception as e:
         _warn_throttled(aid, "err", "jev_ask error account=%s fan=%s: %s", aid, fid, e)
+        _set_backoff(aid)
         return JevAskResult(hit=False, error=f"{type(e).__name__}: {e}"[:200])
+
+    if use_cache:
+        _bounded_set(_turn_cache, ckey, (now, scores, ms), _CACHE_MAX)
 
     via = _pick_hit(scores, threshold)
     res = JevAskResult(hit=via is not None, via=via, scores=scores, ms=ms)
-    if use_cache:
-        _turn_cache[ckey] = (now, res)
-        _turn_cache.move_to_end(ckey)
-        while len(_turn_cache) > _CACHE_MAX:
-            _turn_cache.popitem(last=False)
     if res.hit:
         log.info(
             "jev_ask HIT account=%s fan=%s via=%s scores=%s ms=%d",

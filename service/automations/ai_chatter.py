@@ -125,6 +125,8 @@ from . import _ppv_caption  # the PPV caption prompt, over the media AND the man
 from . import sell_lane  # THE gate every priced send passes through (all engines)
 from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (shadow)
+from . import pack_bundle
+from . import vault_meaning
 # ppv_send owns the ONE price authority (`price_bounds`); ownership.py owns
 # the ONE ownership check (`owned_or_seen_media`, keyed on MEDIA — a fan who
 # bought a clip in a mass blast has no content_offers row at all; see the
@@ -1132,16 +1134,16 @@ _DEFAULTS: dict = {
     "escalation_mult": upsell.ESCALATION_MULT,          # 1.75x off his last paid
     "max_ask_history_mult": upsell.MAX_ASK_VS_HISTORY_MULT,  # 3.0x his biggest-ever PPV
     "vault_meaning_enabled": False,
-    "vault_meaning_provider": "deepinfra",
-    "vault_meaning_model": "Qwen/Qwen3-Embedding-0.6B",
-    "vault_meaning_min_score": 0.30,
+    "vault_meaning_provider": vault_meaning.DEFAULT_PROVIDER,
+    "vault_meaning_model": vault_meaning.DEFAULT_MODEL,
+    "vault_meaning_min_score": vault_meaning.DEFAULT_MIN_SCORE,
     "sell_bundle": "shoot",
-    "sell_bundle_min_photos": 3,
-    "sell_bundle_max_photos": 5,
+    "sell_bundle_min_photos": pack_bundle.DEFAULT_BUNDLE_MIN_PHOTOS,
+    "sell_bundle_max_photos": pack_bundle.DEFAULT_BUNDLE_MAX_PHOTOS,
     "sell_nearest": "note",
     "sell_count": False,
     "jev_ask_enabled": False,
-    "jev_ask_threshold": 0.65,
+    "jev_ask_threshold": _jev_ask.DEFAULT_THRESHOLD,
 }
 
 
@@ -5259,8 +5261,7 @@ def _recent_realized_raw(rst: RhythmState | None) -> list[dict]:
 # is LADDER-scoped (ladder_state.offers_paused_until / status) and nothing else.
 
 def _sell_turn(c: "_Cand", lang: str, *, model_says_ask: bool = False,
-               wide_ask: str | None = None,
-               jev_ask: str | None = None) -> sell_lane.Turn:
+               wide_ask: str | None = None) -> sell_lane.Turn:
     """His side of this turn, as the seller reads it. One place, so the closer and
     the seam can never disagree about which message (or which language) is being
     judged — nor about whether the MODEL also read an ask in it (`_sell_signal`),
@@ -5271,8 +5272,7 @@ def _sell_turn(c: "_Cand", lang: str, *, model_says_ask: bool = False,
     return sell_lane.Turn(text=c.last_body, at=c.last_in_at,
                           our_last_at=c.last_out_at,
                           fan_spoke_last=(c.last_dir == "in"), lang=lang,
-                          model_says_ask=model_says_ask, wide_ask=wide_ask,
-                          jev_ask=jev_ask)
+                          model_says_ask=model_says_ask, wide_ask=wide_ask)
 
 
 async def _load_ladders(account_id: str, fan_ids) -> dict[int, LadderState]:
@@ -6850,6 +6850,7 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     )
     retry, _ = _parse_offer_marker((res.content or "").strip())
     retry, _ = cat_stickers.parse_marker(retry)
+    retry, _ = _sell_signal.parse(retry)
     if _RATING_SCORE_RE.search(retry):
         return retry, True, True
     return raw, True, False
@@ -8659,13 +8660,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _wide = lane.wide_ask(c.last_in_text,
                                   _sell_signal.last_outbound(c.messages),
                                   lang=fan_lang, fan_id=fan_id)
-            _jev = None
             vault_ask = _language.is_content_ask(c.last_body, fan_lang) or bool(_wide)
-            if not vault_ask and not seller_off:
-                # Jev advises the chat LLM rather than forcing a PPV directly;
-                # the LLM decides whether to emit `SELL: yes` or tease/chat first.
-                _jev = await lane.jev_ask(fan_id, c.last_in_text, c.messages,
-                                          at=c.last_in_at)
             # Lean-in pivot: he's getting physical/horny (ESCALATION) with something
             # to sell and HAS chatted a bit — ride it as an offer instead of teasing
             # again. An explicit content-ask already owns the pivot, so don't
@@ -9027,6 +9022,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                if d == "in")
             canon = ("keep" if not bio_gate_on
                      else "show" if (bio_was_asked or bio_asks_now) else "hide")
+            # Run Jev only after `kind` and `_hook_plan` are finalized so
+            # no-sale beats never pay for Jev or receive selling hints.
+            _jev_adv = await lane.advise(
+                fan_id, c.last_in_text, c.messages, at=c.last_in_at,
+                already_ask=vault_ask,
+                blocked=seller_off or kind in _TURNS_NOT_SELLING or bool(_hook_plan),
+            )
             msgs, presented = _build_messages(persona, f, c, asked, tail,
                                               shape=_shape,
                                               canon=canon,
@@ -9060,8 +9062,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                               buyer_facts=buyer_facts,
                                               clock=clock_line(clock_tz),
                                               day=day,
-                                              sell_signal=signal_on or bool(_jev),
-                                              jev_hint=_jev_ask.prompt_hint(_jev),
+                                              sell_signal=signal_on,
+                                              jev_hint=_jev_adv.hint,
                                               v=v)
             try:
                 res = await llm_client.chat(
@@ -9098,11 +9100,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # is an OR now, and the same verdict rides the Turn into the lane below,
             # which is where the authoritative detector lives.
             raw, _model_ask = _sell_signal.parse(raw)
-            if signal_on or _jev:
+            if signal_on or _jev_adv.armed:
                 vault_ask = _sell_signal.decide(
                     regex_says=vault_ask, model_says=_model_ask,
                     account_id=account_id, fan_id=fan_id, engine=_PURPOSE,
-                    via=_wide or (_jev if _model_ask else None))
+                    via=_jev_adv.with_wide(_wide, _model_ask))
 
             # A rating with no number in it is not a rating — re-ask once. Placed AFTER
             # the marker parse on purpose; see _scored_or_re_asked for why.
@@ -9291,9 +9293,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # it a model-only ask is refused `R_NOT_ARMED` inside the gate
                     # however plainly `vault_ask` said yes out here.
                     fan_id, _sell_turn(c, fan_lang,
-                                       model_says_ask=(signal_on or bool(_jev)) and _model_ask,
-                                       wide_ask=_wide,
-                                       jev_ask=_jev if _model_ask else None),
+                                       model_says_ask=(signal_on or _jev_adv.armed) and _model_ask,
+                                       wide_ask=_jev_adv.with_wide(_wide, _model_ask)),
                     fan=f,
                     blocked=seller_off,
                     counters=sell_lane.AskCounters(
@@ -9360,7 +9361,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # second pending that would block the next one. `offer_item is None` still
             # stops us stacking a teaser on a FRESH ask fired this same turn.
             if (teaser_cfg is not None and hot_thread and not dry_run
-                    and offer_item is None and not _leak
+                    and offer_item is None and not _pack_plan and not _leak
                     and not seller_off
                     and not (fan_ladder is not None and fan_ladder.offers_paused_until
                              and fan_ladder.offers_paused_until > now)):
@@ -9396,7 +9397,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # reactive discount-on-balk. A haggle re-push at a companion/broke fan stays
             # braked on purpose (that's a de-escalation the operator didn't ask to force).
             if (teaser is None and haggling and not dry_run and not _leak
-                    and not seller_off and offer_item is None):
+                    and not seller_off and offer_item is None and not _pack_plan):
                 _prev = await _last_unpaid_teaser(account_id, fan_id)
                 # A resend is a PAID send — obey the broke/declined pause brake, same as
                 # any priced rung, so a man who said he's out is never re-pitched.
@@ -9442,7 +9443,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # ai_chatter has nothing to send — no candidate item, or its caps are
             # spent — the teaser is the fan's only offer and must still fire.
             if (teaser is None and convo_teaser_cfg is not None and not dry_run
-                    and offer_item is None
+                    and offer_item is None and not _pack_plan
                     and not _leak and (not seller_off or _teaser_ignore_brakes)):
                 # Adaptive cadence: if nobody is selling him a PPV (none pending, none
                 # going out this turn), the convo-teaser is his ONLY offer — fire it
@@ -9559,6 +9560,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # truncated away and never fires. The incident thread is exactly this shape.
             if kind == _TURN_BRUSH_OFF and parts:
                 parts = parts[:1]
+            _pack_only = False
             if not parts:
                 # A sticker-only reply (empty text + a tag) is a legit pure
                 # reaction — real girls answer "lol" with a gif, and ~150 of these
@@ -9590,6 +9592,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         offers_deferred += 1
                     offer_item = None
                     teaser = None
+                elif _pack_plan:
+                    # Marker-only reply (`SELL: yes` stripped to empty) with an
+                    # already-gated vault pack: flow through to the single
+                    # `lane.deliver` site below instead of abandoning the turn.
+                    _pack_only = True
+                    offer_item = None
+                    teaser = None
+                    sticker_tag = None
                 else:
                     dropped_empty += 1
                     log.info("ai_chatter dropped empty reply account=%s fan=%s "
@@ -10145,7 +10155,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         log.info("ai_chatter sticker sent account=%s fan=%s "
                                  "tag=%s gif=%s solo=%s", account_id, fan_id,
                                  sticker_tag, gid, not parts)
-            if not parts and not sticker_sent:
+            if not parts and not sticker_sent and not _pack_only:
                 # The gif WAS the reply and it never landed — a real failure, not a
                 # policy drop. It used to count itself and say nothing, which made an
                 # unsent reply indistinguishable in the log from one that went out.
@@ -10153,7 +10163,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 log.warning("ai_chatter sticker-only reply never landed account=%s "
                             "fan=%s tag=%s", account_id, fan_id, sticker_tag)
                 continue
-            await _mark_reply_sent(account_id, fan_id, now)
+            if parts or sticker_sent:
+                await _mark_reply_sent(account_id, fan_id, now)
             # 🙋 HIS ANSWER HAS LANDED — now the content he asked for. Decided far
             # above (`lane.plan`), delivered here, in this order on purpose: the
             # reply is the answer to his question and the PPV is what it points at.
@@ -10179,6 +10190,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                            voice_line=(_hook[0].bridge
                                                        if kind == _TURN_HOOK_UPSELL and _hook
                                                        else None))
+                if _pack_only:
+                    if _sold.sold:
+                        await _mark_reply_sent(account_id, fan_id, now)
+                        sent_ok = True
+                    else:
+                        dropped_empty += 1
+                        continue
                 # The hook's budget is spent on the CONFIRMED send and nowhere else.
                 # A plan that was decided but never landed — rhythm parked the reply,
                 # the send failed, the wire audit refused, a dry run — stamps NOTHING,
