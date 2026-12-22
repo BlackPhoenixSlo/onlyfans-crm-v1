@@ -69,6 +69,7 @@ from db.engine import get_session
 from db.models import Fan, VaultFolder, VaultFolderItem, VaultItem
 from jsonsafe import load_json
 
+from . import vault_meaning
 from ._common import load_voice_blocks, resolve_model
 # Re-exported, not merely used: `content_resolver.Contract` and
 # `content_resolver.NO_MATCH` are what ~80 call sites across pack_sender,
@@ -482,24 +483,72 @@ async def kind_of(account_id: str, media_ids: list[int]) -> dict[int, str]:
         )).all()
     return {int(m): str(k or "photo") for m, k in rows}
 
+def _semantic_query(contract: Contract) -> str:
+    subj = " ".join(str(contract.subject or "").split()).strip()
+    quote = " ".join(str(contract.quote or "").split()).strip()
+    if subj and quote:
+        if subj.lower() in quote.lower():
+            return quote
+        return f"{subj} — {quote}"
+    if subj:
+        return subj
+    if quote:
+        return quote
+    return " ".join(contract.terms or ())
+
+
+async def _semantic_pool(account_id: str, contract: Contract, seen: set[int],
+                         cfg: dict | None, *,
+                         media_kind: str | None = None,
+                         min_score: float | None = None,
+                         limit: int = 60) -> list[tuple[int, str]]:
+    if not (cfg and cfg.get("vault_meaning_enabled")):
+        return []
+    query = _semantic_query(contract)
+    if not query:
+        return []
+    score_floor = (
+        float(min_score) if min_score is not None
+        else float(cfg.get("vault_meaning_min_score", vault_meaning.DEFAULT_MIN_SCORE))
+    )
+    hits = await vault_meaning.rank(
+        account_id,
+        query,
+        media_kind=media_kind,
+        exclude=seen,
+        company=contract.company,
+        limit=limit,
+        min_score=score_floor,
+        provider=cfg.get("vault_meaning_provider"),
+        model=cfg.get("vault_meaning_model"),
+    )
+    return [(h.media_id, h.desc[:_DESC_LEN]) for h in hits if h.desc]
+
+
 async def _substitutes(account_id: str, fan_id: int, contract: Contract,
                        pool: list[tuple[int, str]], seen: set[int], count: int,
-                       model: str) -> list[int]:
+                       model: str, *, cfg: dict | None = None) -> list[int]:
     """What she can offer instead: the judged answer, then the SQL one.
 
     The LLM half may be capped, erroring or simply unhelpful, and a refusal that
     falls back to silence is the failure this whole path exists to end — so the
     SQL draw stays underneath it as the floor, never as the first answer.
     """
-    if pool:
+    use_pool = list(pool)
+    if not use_pool and cfg and cfg.get("vault_meaning_enabled"):
+        # Media-kind filter may have emptied `pool`; relax kind for semantic nearest.
+        use_pool = await _semantic_pool(
+            account_id, contract, seen, cfg, media_kind=None, min_score=0.15, limit=40,
+        )
+    if use_pool:
         try:
-            if alts := await _nearest(account_id, fan_id, contract, pool,
+            if alts := await _nearest(account_id, fan_id, contract, use_pool,
                                       count, model):
                 return alts
         except Exception:
             log.warning("nearest failed account=%s fan=%s", account_id, fan_id,
                         exc_info=True)
-    return await _alternatives(account_id, fan_id, pool, seen, count)
+    return await _alternatives(account_id, fan_id, use_pool, seen, count)
 
 
 # ── The resolver ────────────────────────────────────────────────────
@@ -509,7 +558,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                   contract: Contract | None = None,
                   require_curated: bool = False,
                   verify: bool = True,
-                  n_msgs: int = 20) -> Resolution:
+                  n_msgs: int = 20,
+                  cfg: dict | None = None) -> Resolution:
     """Media for this fan that satisfies what he asked for, or a typed refusal.
 
     `require_curated` — draw ONLY from operator-curated shelves. A priced send
@@ -560,11 +610,20 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
             return _empty(contract, UNSUPPORTED_SUBJECT)
     else:
         have = {mid for mid, _ in trusted}
+        semantic: list[tuple[int, str]] = []
+        if not generic and cfg and cfg.get("vault_meaning_enabled"):
+            semantic = [
+                (m, t) for m, t in await _semantic_pool(
+                    account_id, contract, seen, cfg, media_kind=contract.media_kind,
+                )
+                if m not in have
+            ]
+            have.update(m for m, _ in semantic)
         found = [(m, t) for m, t in
                  await _described_pool(account_id, seen, contract.media_kind,
                                        contract.terms)
                  if m not in have]
-        pool = trusted + found
+        pool = (trusted + semantic + found)[:_CANDIDATES_MAX]
     trusted_ids = {mid for mid, _ in trusted}
     if not pool:
         # `_described_pool` already degrades a vocabulary miss to a broad draw, so
@@ -573,10 +632,16 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         # account whose videos are undescribed — one live account carries 121
         # videos and 99 audio clips with none of the audio described) or he
         # really has seen it all.
+        alt_pool = (
+            await _semantic_pool(account_id, contract, seen, cfg,
+                                 media_kind=None, min_score=0.15, limit=count)
+            if (not generic and cfg and cfg.get("vault_meaning_enabled"))
+            else []
+        )
         return _empty(contract,
                       NO_MEDIA_OF_KIND if contract.media_kind in MEDIA_KINDS
                       else EXHAUSTED_FOR_FAN,
-                      alternatives=await _alternatives(account_id, fan_id, [],
+                      alternatives=await _alternatives(account_id, fan_id, alt_pool,
                                                        seen, count))
 
     # Media kind is a promise too: "send me a video" is not satisfied by a photo,
@@ -588,8 +653,14 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                 if kinds.get(mid, contract.media_kind) == contract.media_kind]
         trusted_ids &= {mid for mid, _ in pool}
         if not pool:
+            alt_pool = (
+                await _semantic_pool(account_id, contract, seen, cfg,
+                                     media_kind=None, min_score=0.15, limit=count)
+                if (not generic and cfg and cfg.get("vault_meaning_enabled"))
+                else []
+            )
             return _empty(contract, NO_MEDIA_OF_KIND,
-                          alternatives=await _alternatives(account_id, fan_id, [],
+                          alternatives=await _alternatives(account_id, fan_id, alt_pool,
                                                            seen, count))
 
     # SOLO unless he asked otherwise. Applied to the whole pool — including the
@@ -616,14 +687,14 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         # this" instead of guessing or going quiet.
         return _empty(contract, CUSTOM_REQUEST, considered=considered,
                       alternatives=await _substitutes(account_id, fan_id, contract,
-                                                  pool, seen, count, model))
+                                                  pool, seen, count, model, cfg=cfg))
     try:
         picked = await _match(account_id, fan_id, contract, pool, count, model)
     except Exception:
         log.warning("match failed account=%s fan=%s", account_id, fan_id, exc_info=True)
         return _empty(contract, LLM_UNAVAILABLE, considered=considered)
     if not picked:
-        alts = await _substitutes(account_id, fan_id, contract, pool, seen, count, model)
+        alts = await _substitutes(account_id, fan_id, contract, pool, seen, count, model, cfg=cfg)
         # 🚨 A GENERIC ask can never fail to match. Operator ruling 2026-08-11:
         # "show me — always find something." He named nothing, so there is no
         # promise for a pick to break; refusing here is the bug, not the safety.

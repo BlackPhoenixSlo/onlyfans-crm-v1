@@ -147,7 +147,8 @@ async def _values_for(account_id: str, media: list[int]) -> dict[int, int]:
 
 
 async def compose_by_value(account_id: str, avail_ids: list[int],
-                           target_cents: int) -> tuple[list[int], int]:
+                           target_cents: int, *,
+                           desired_count: int | None = None) -> tuple[list[int], int]:
     """Fill `target_cents` with real content, then pad toward the soft target.
 
     Returns `(media, value_cents)`. `value_cents` may be LESS than the target —
@@ -162,6 +163,11 @@ async def compose_by_value(account_id: str, avail_ids: list[int],
          Filler never raises the price; it raises the count toward 7.
     """
     values = await _values_for(account_id, avail_ids)
+    if desired_count is not None:
+        cap_n = max(1, min(int(desired_count), MAX_ITEMS))
+        chosen = list(avail_ids[:cap_n])
+        total = sum(values.get(m, 0) for m in chosen)
+        return chosen, total
     kinds_by_id = await content_resolver.kind_of(account_id, avail_ids)
     payoff = [m for m in avail_ids if values.get(m, 0) > FILLER_MAX_CENTS]
     filler = [m for m in avail_ids if values.get(m, 0) <= FILLER_MAX_CENTS]
@@ -494,7 +500,8 @@ def veto_to_shelf(px_cents: int, avail: int) -> int:
     return max(upsell.OF_PRICE_FLOOR_CENTS, avail * CENTS_PER_ITEM)
 
 
-def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int) -> int | None:
+def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int,
+                 min_items: int = MIN_ITEMS) -> int | None:
     """The rung this fan is owed against a shelf of `avail` items, or None:
     DO NOT OFFER. PURE — which is the whole point of `LadderCtx`.
 
@@ -508,7 +515,7 @@ def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int) -> int | None:
     snapping DOWN can only reduce the ask, so it cannot breach the cap it has
     just passed.
     """
-    if avail < MIN_ITEMS:        # no price makes a pack out of two photos
+    if avail < min_items:        # no price makes a pack out of too few items
         return None
     rung = ladder_rung(max_paid_cents=ctx.max_paid_cents, misses=ctx.misses,
                        has_video=has_video)
@@ -517,7 +524,9 @@ def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int) -> int | None:
 
 
 async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
-                            avail_ids: list[int],
+                            avail_ids: list[int], *,
+                            min_items: int = MIN_ITEMS,
+                            desired_count: int | None = None,
                             ) -> tuple[int, list[int], int] | None:
     """`(price, media, value)` the pre-ladder way — `pack_price_ladder: false`.
 
@@ -528,7 +537,7 @@ async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
     There is no lift and no revoke here — neither concept exists off the rungs.
     """
     avail = len(avail_ids)
-    if avail < MIN_ITEMS:
+    if avail < min_items:
         return None
     from .ai_chatter import _paid_ppv_facts        # local: avoid an import cycle
 
@@ -551,7 +560,8 @@ async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
         return None
     cap, _tier = bounds_for(max_paid)
     px = veto_to_shelf(min(int(quote.price_cents), cap), avail)
-    media, value = await compose_by_value(account_id, avail_ids, px)
+    media, value = await compose_by_value(account_id, avail_ids, px,
+                                          desired_count=desired_count)
     return px, media, value
 
 
@@ -571,7 +581,8 @@ class Pack:
 
 async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
                          avail_ids: list[int], cfg: dict | None = None, *,
-                         min_items: int = MIN_ITEMS) -> Pack:
+                         min_items: int = MIN_ITEMS,
+                         desired_count: int | None = None) -> Pack:
     """Settle the PRICE and the CONTENT together — each one decides the other.
 
     Composition stops the moment the price is covered, so the count a price buys
@@ -602,9 +613,12 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
     """
     if ladder_on(cfg):
         settled = await _negotiate_on_ladder(account_id, fan_id, avail_ids,
-                                             min_items=min_items)
+                                             min_items=min_items,
+                                             desired_count=desired_count)
     else:
-        settled = await _negotiate_legacy(account_id, fan_id, item, avail_ids)
+        settled = await _negotiate_legacy(account_id, fan_id, item, avail_ids,
+                                          min_items=min_items,
+                                          desired_count=desired_count)
     if settled is None:
         return Pack([], 0, 0, REFUSE_NO_PRICE)
 
@@ -640,7 +654,9 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
 
 async def _negotiate_on_ladder(account_id: str, fan_id: int,
                                avail_ids: list[int], *,
-                               min_items: int) -> tuple[int, list[int], int] | None:
+                               min_items: int,
+                               desired_count: int | None = None
+                               ) -> tuple[int, list[int], int] | None:
     """`(price, media, value)` off the rungs, or None meaning DO NOT OFFER.
 
     The three rules of `negotiate_pack`, over ONE `LadderCtx`. Every price here
@@ -648,6 +664,26 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
     """
     avail = len(avail_ids)
     ctx = await ladder_context(account_id, fan_id)
+    if desired_count is not None:
+        media, value = await compose_by_value(
+            account_id, avail_ids, 0, desired_count=desired_count,
+        )
+        if len(media) < min_items:
+            return None
+        pack_has_video = await has_moving_media(account_id, media)
+        # Value-equivalent shelf depth prevents 3-4 explicit photos ($30-40 worth)
+        # from being vetoed down to $10 by the legacy flat $5/item count rule.
+        value_equiv = max(len(media), value // CENTS_PER_ITEM)
+        px = ladder_price(ctx, has_video=pack_has_video, avail=value_equiv,
+                          min_items=min_items)
+        if px is None:
+            return None
+        log.info("pack ladder bundle account=%s fan=%s px=%s max_paid=%s "
+                 "misses=%s video=%s n=%s val=%s", account_id, fan_id, px,
+                 ctx.max_paid_cents, ctx.misses, pack_has_video,
+                 len(media), value)
+        return px, media, value
+
     shelf_has_video = await has_moving_media(account_id, avail_ids)
 
     px = ladder_price(ctx, has_video=shelf_has_video, avail=avail)

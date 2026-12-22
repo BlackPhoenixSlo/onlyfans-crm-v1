@@ -14,6 +14,7 @@ message, a fallback, or an operator escalation — but it always knows why.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # ── Typed refusals ──────────────────────────────────────────────────
@@ -110,3 +111,68 @@ class Resolution:
 
 def _empty(contract: Contract, refusal: str, **kw) -> Resolution:
     return Resolution(media_ids=[], contract=contract, refusal=refusal, **kw)
+
+
+COUNT_MAX = 5
+
+_NUMBER_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12,
+}
+_NOT_A_COUNT = frozenset({
+    "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes",
+    "hour", "hours", "few", "couple", "lot", "lots", "bunch", "ton", "tons",
+    "handful", "pair",
+})
+_PRICE_AGE = frozenset({
+    "dollar", "dollars", "buck", "bucks", "usd", "euro", "euros",
+    "cent", "cents", "year", "years", "yr", "yrs", "yo", "old",
+})
+_GAP_STOP = _PRICE_AGE | frozenset({
+    "and", "or", "but", "so", "then", "i", "im", "me", "my", "you", "u",
+    "ur", "your", "is", "am", "are", "was", "want", "wanna", "need",
+    "send", "get", "buy", "have", "got", "give", "for", "to", "of",
+    "the", "with", "in", "on", "at", "from", "if",
+})
+_BUNDLE_WORDS = frozenset({"bundle", "pack", "set"})
+_KIND_NOUNS = frozenset({
+    "video", "videos", "vid", "vids", "clip", "clips",
+    "pic", "pics", "picture", "pictures", "photo", "photos", "image", "images",
+})
+_COUNT_TOKEN = re.compile(r"[$€£]?\d+(?:[.,]\d+)?[$€£]?|[a-z]+")
+
+
+def _count_word(tok: str) -> int | None:
+    if tok.isdigit():
+        return int(tok)
+    if tok in ("a", "an"):
+        return None
+    return _NUMBER_WORDS.get(tok)
+
+
+def asked_count(text: str | None) -> int | None:
+    """Extract an explicit requested media count (2..COUNT_MAX) from a fan's ask."""
+    toks = _COUNT_TOKEN.findall(str(text or "").lower())
+    found: list[int] = []
+    for i, tok in enumerate(toks):
+        n = _count_word(tok)
+        if n is None:
+            continue
+        if i >= 2 and toks[i - 1] == "of" and toks[i - 2] in _BUNDLE_WORDS:
+            nxt = toks[i + 1] if i + 1 < len(toks) else ""
+            if nxt not in _NOT_A_COUNT and nxt not in _PRICE_AGE:
+                found.append(n)
+                continue
+        for gap in range(3):
+            j = i + 1 + gap
+            if j >= len(toks):
+                break
+            w = toks[j]
+            if w in _KIND_NOUNS:
+                found.append(n)
+                break
+            if not w.isalpha() or w in _NOT_A_COUNT or w in _GAP_STOP or w in _NUMBER_WORDS:
+                break
+    top = max(found, default=0)
+    return min(COUNT_MAX, top) if top > 1 else None

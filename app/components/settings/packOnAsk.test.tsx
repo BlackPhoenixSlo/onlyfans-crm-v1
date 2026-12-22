@@ -126,4 +126,27 @@ describe("answering a content-ask", () => {
     });
     expect(veto).toBeDisabled();
   });
+
+  it("saves semantic matching, bundle fill, nearest mode, and asked-count knobs", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config") ? CONFIG_RESPONSE : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+    await user.click(await screen.findByRole("checkbox", {
+      name: /Answer with the content, not a sentence/i,
+    }));
+    await user.click(screen.getByRole("checkbox", { name: /Semantic vault matching/i }));
+    await user.selectOptions(screen.getByRole("combobox", { name: /Photo PPV bundle mode/i }), "fill");
+    await user.selectOptions(screen.getByRole("combobox", { name: /Nearest match on miss/i }), "plain");
+    await user.click(screen.getByRole("checkbox", { name: /Honor asked count/i }));
+
+    await user.click(inFlowSave());
+    const body = relayPut.mock.calls.at(-1)?.[1] as { config: Record<string, unknown> };
+    expect(body.config.vault_meaning_enabled).toBe(true);
+    expect(body.config.sell_bundle).toBe("fill");
+    expect(body.config.sell_nearest).toBe("plain");
+    expect(body.config.sell_count).toBe(true);
+  });
 });

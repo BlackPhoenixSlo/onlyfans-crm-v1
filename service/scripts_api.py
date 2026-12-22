@@ -47,8 +47,9 @@ from db.models import (
     CATALOG_IS_SINGLE, AccountAiConfig, CatalogItem,
     ContentOffer, Fan, Message, created_at_text, parse_ts,
 )
-from automations import (_ghost, _hook_upsell, _sell_signal, _voice, rhythm,
-                         script_packs, starter_catalog)
+from automations import (_ghost, _hook_upsell, _sell_signal, _voice,
+                         pack_sender, rhythm, script_packs, starter_catalog,
+                         vault_meaning)
 from automations._common import load_voice_blocks
 # The bound on the operator's typing-pace knob. Read from the engine rather than
 # retyped, so the API cannot advertise a maximum the send path would clamp away.
@@ -142,6 +143,8 @@ _INT_KNOBS = {
     # position the planner refuses forever (the 2026-07-31 value shape).
     "gather_close_price_cents": (300, 20_000),
     "gather_close_count": (2, 10),
+    "sell_bundle_min_photos": (2, 5),
+    "sell_bundle_max_photos": (2, 10),
 }
 
 # Float-valued knobs (ladder aggressiveness). Clamped to sane ranges: the ceiling
@@ -175,6 +178,7 @@ _FLOAT_KNOBS = {
     # How far apart two of his messages must be to read as a second ATTEMPT rather
     # than one thought arriving in bubbles.
     "rhythm_stepout_break_gap_s": (0.0, 3600.0),
+    "vault_meaning_min_score": (0.0, 0.95),
 }
 _MODES = ("backup", "always")
 # Where her sleep window comes from with no explicit override — the house night, or
@@ -566,6 +570,32 @@ def _validate_cfg(cfg: dict) -> dict:
     # more than the attached content is worth.
     if "value_caps_price" in cfg:
         out["value_caps_price"] = truthy(cfg["value_caps_price"])
+    if "vault_meaning_enabled" in cfg:
+        out["vault_meaning_enabled"] = truthy(cfg["vault_meaning_enabled"])
+    if "vault_meaning_provider" in cfg and cfg["vault_meaning_provider"] is not None:
+        _vmp = str(cfg["vault_meaning_provider"]).strip().lower()
+        if _vmp not in vault_meaning.SUPPORTED_PROVIDERS:
+            raise HTTPException(
+                422, f"vault_meaning_provider must be one of {vault_meaning.SUPPORTED_PROVIDERS}")
+        out["vault_meaning_provider"] = _vmp
+    if "vault_meaning_model" in cfg and cfg["vault_meaning_model"] is not None:
+        _vmm = str(cfg["vault_meaning_model"]).strip()[:120]
+        if not _vmm:
+            raise HTTPException(422, "vault_meaning_model must be a non-empty string")
+        out["vault_meaning_model"] = _vmm
+    if "sell_bundle" in cfg and cfg["sell_bundle"] is not None:
+        _sb = str(cfg["sell_bundle"]).strip().lower()
+        if _sb not in pack_sender.SELL_BUNDLES:
+            raise HTTPException(422, f"sell_bundle must be one of {pack_sender.SELL_BUNDLES}")
+        out["sell_bundle"] = _sb
+    if "sell_nearest" in cfg and cfg["sell_nearest"] is not None:
+        _sn = str(cfg["sell_nearest"]).strip().lower()
+        if _sn not in pack_sender.SELL_NEAREST_MODES:
+            raise HTTPException(
+                422, f"sell_nearest must be one of {pack_sender.SELL_NEAREST_MODES}")
+        out["sell_nearest"] = _sn
+    if "sell_count" in cfg:
+        out["sell_count"] = truthy(cfg["sell_count"])
     # The ask/vault price ladder (operator ruling 2026-08-12), default ON.
     #
     # 🚨 It shipped WITHOUT this line and the commit message claimed "false
@@ -693,7 +723,8 @@ def _validate_cfg(cfg: dict) -> dict:
     # `hi = max(lo, hi)` at read time, and THAT is what keeps `randrange` from being
     # handed a negative width inside the candidate loop.
     for _lo_k, _hi_k in (("rhythm_stepout_min_exchanges", "rhythm_stepout_max_exchanges"),
-                         ("rhythm_stepout_min_minutes", "rhythm_stepout_max_minutes")):
+                         ("rhythm_stepout_min_minutes", "rhythm_stepout_max_minutes"),
+                         ("sell_bundle_min_photos", "sell_bundle_max_photos")):
         if _lo_k in out and _hi_k in out and out[_lo_k] > out[_hi_k]:
             raise HTTPException(422, f"{_lo_k} must be <= {_hi_k}")
     ml = cfg.get("msg_limits_by_signal")
@@ -1532,3 +1563,36 @@ async def cancel_offer(offer_id: int, body: _CancelBody = Body(...)) -> dict:
     if (res.rowcount or 0) == 0:
         raise HTTPException(404, "no open offer with that id")
     return {"status": "ok"}
+
+
+class _VaultMeaningRefreshBody(BaseModel):
+    account_id: str
+    force: bool = False
+
+
+@router.get("/admin/vault-meaning/status")
+async def vault_meaning_status(account_id: str = Query(...)) -> dict[str, Any]:
+    assert_account_owned(account_id)
+    return vault_meaning.status(account_id)
+
+
+@router.post("/admin/vault-meaning/refresh")
+async def vault_meaning_refresh(body: _VaultMeaningRefreshBody = Body(...)) -> dict[str, Any]:
+    assert_account_owned(body.account_id)
+    provider = None
+    model = None
+    async with get_session() as s:
+        row = await s.get(AccountAiConfig, body.account_id)
+        if row is not None and row.ai_chatter_config_json:
+            try:
+                stored = json.loads(row.ai_chatter_config_json) or {}
+                provider = stored.get("vault_meaning_provider")
+                model = stored.get("vault_meaning_model")
+            except Exception:
+                pass
+    try:
+        return await vault_meaning.refresh(
+            body.account_id, provider=provider, model=model, force=bool(body.force),
+        )
+    except llm_client.LLMError as e:
+        raise HTTPException(400, str(e))

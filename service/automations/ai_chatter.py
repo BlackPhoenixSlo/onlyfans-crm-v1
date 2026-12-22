@@ -1130,6 +1130,15 @@ _DEFAULTS: dict = {
     # to let a whale run. Conversion drops past 3x (52%→31%), so the UI warns on it.
     "escalation_mult": upsell.ESCALATION_MULT,          # 1.75x off his last paid
     "max_ask_history_mult": upsell.MAX_ASK_VS_HISTORY_MULT,  # 3.0x his biggest-ever PPV
+    "vault_meaning_enabled": False,
+    "vault_meaning_provider": "deepinfra",
+    "vault_meaning_model": "Qwen/Qwen3-Embedding-0.6B",
+    "vault_meaning_min_score": 0.30,
+    "sell_bundle": "shoot",
+    "sell_bundle_min_photos": 3,
+    "sell_bundle_max_photos": 5,
+    "sell_nearest": "note",
+    "sell_count": False,
 }
 
 

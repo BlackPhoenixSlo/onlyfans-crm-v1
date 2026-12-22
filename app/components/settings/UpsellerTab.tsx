@@ -457,6 +457,88 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
           </span>
         </label>
 
+        {/* ── exact-request semantic match + auto-fill PPV bundles ── */}
+        <div className={cn("rounded-md border border-border bg-bg-elev-1 px-3 py-2.5 space-y-3",
+          cfg.pack_on_ask_enabled ? "" : "opacity-50 pointer-events-none")}>
+          <div className="text-fg-dim text-xs">Semantic exact-request match &amp; PPV bundle fill</div>
+
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input type="checkbox" className="mt-0.5"
+              checked={!!cfg.vault_meaning_enabled}
+              disabled={!cfg.pack_on_ask_enabled}
+              onChange={(e) => set({ vault_meaning_enabled: e.target.checked })} />
+            <span className="text-sm">
+              <span className="font-medium">Semantic vault matching (match exact request by meaning)</span>
+              <span className="block max-md:hidden text-fg-dim text-xs">
+                Ranks all described vault items by embedding similarity to the fan&apos;s
+                exact request before matching — catches requests where his words don&apos;t
+                match description keywords.
+              </span>
+            </span>
+          </label>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
+            <label className="space-y-1">
+              <div className="text-fg-dim text-xs">Photo PPV bundle mode</div>
+              <select className={`${INPUT} w-full`}
+                disabled={!cfg.pack_on_ask_enabled}
+                value={cfg.sell_bundle ?? "shoot"}
+                onChange={(e) => set({
+                  sell_bundle: e.target.value as "shoot" | "fill",
+                })}>
+                <option value="shoot">shoot (default)</option>
+                <option value="fill">fill (auto-fill to 3–5 photos)</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <div className="text-fg-dim text-xs">Nearest match on miss</div>
+              <select className={`${INPUT} w-full`}
+                disabled={!cfg.pack_on_ask_enabled}
+                value={cfg.sell_nearest ?? "note"}
+                onChange={(e) => set({
+                  sell_nearest: e.target.value as "off" | "plain" | "note",
+                })}>
+                <option value="note">note (&quot;not exactly… but&quot;)</option>
+                <option value="plain">plain (describe what&apos;s attached)</option>
+                <option value="off">off (refuse on miss)</option>
+              </select>
+            </label>
+            <label className="flex items-start gap-2 cursor-pointer pt-5">
+              <input type="checkbox" className="mt-0.5"
+                checked={!!cfg.sell_count}
+                disabled={!cfg.pack_on_ask_enabled}
+                onChange={(e) => set({ sell_count: e.target.checked })} />
+              <span className="text-sm">
+                <span className="font-medium">Honor asked count</span>
+                <span className="block text-fg-dim text-xs">&quot;4 pics&quot;, &quot;2 vids&quot;</span>
+              </span>
+            </label>
+          </div>
+
+          {cfg.sell_bundle === "fill" && (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+              <label className="space-y-1">
+                <div className="text-fg-dim text-xs">Min photos / bundle</div>
+                <input type="number" min={2} max={5} className={`${INPUT} w-full`}
+                  disabled={!cfg.pack_on_ask_enabled}
+                  value={cfg.sell_bundle_min_photos ?? 3}
+                  onChange={(e) => set({
+                    sell_bundle_min_photos: Math.max(2, Math.min(5, parseInt(e.target.value || "3", 10) || 3)),
+                  })} />
+              </label>
+              <label className="space-y-1">
+                <div className="text-fg-dim text-xs">Max photos / bundle</div>
+                <input type="number" min={2} max={10} className={`${INPUT} w-full`}
+                  disabled={!cfg.pack_on_ask_enabled}
+                  value={cfg.sell_bundle_max_photos ?? 5}
+                  onChange={(e) => set({
+                    sell_bundle_max_photos: Math.max(2, Math.min(10, parseInt(e.target.value || "5", 10) || 5)),
+                  })} />
+              </label>
+            </div>
+          )}
+        </div>
+
         {/* ── who else may answer the ask ──────────────────────────────────
             The same lane, reached by the other chat engines through sell_lane,
             which re-checks every seller brake plus the qualification gate. Both

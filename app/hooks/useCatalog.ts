@@ -183,6 +183,19 @@ export interface AiChatterConfig {
    *  restores the hard veto: never charge more than the attached content is
    *  worth by the card. OFF by default. */
   value_caps_price?: boolean;
+  /** Semantic exact-request matching over described vault items (off by default). */
+  vault_meaning_enabled?: boolean;
+  vault_meaning_provider?: "deepinfra" | "openrouter";
+  vault_meaning_model?: string;
+  vault_meaning_min_score?: number;
+  /** PPV bundle filling: "shoot" (default) or "fill" (auto-fill photos to target size). */
+  sell_bundle?: "shoot" | "fill";
+  sell_bundle_min_photos?: number;
+  sell_bundle_max_photos?: number;
+  /** Nearest-match fallback when exact request misses: "note" | "plain" | "off". */
+  sell_nearest?: "off" | "plain" | "note";
+  /** Honor fan's asked piece count ("4 pics", "bundle of 3", "2 vids"). */
+  sell_count?: boolean;
   /** Hard takeover: once a fan is in an active sale, the seller drives his thread
    *  regardless of the base chatter mode (bypasses backup-SLA + closer-skip), then
    *  hands back via the cooldown. Inert unless the gate is on. */

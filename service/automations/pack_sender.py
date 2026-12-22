@@ -70,7 +70,7 @@ import vault_pack_picker
 from db.engine import get_session
 from db.models import CATALOG_IS_SINGLE, CatalogItem, VaultItem, VaultSend
 
-from . import content_resolver, pack_pricing
+from . import content_contract, content_resolver, pack_pricing, vault_meaning
 # The two outbound guards every OTHER lane already runs. This lane ran neither
 # until 2026-09-08; see the block in `_deliver` for why they belong at the wire.
 from ._common import apply_word_restriction, scan_offplatform
@@ -81,13 +81,16 @@ from .pack_audit import (  # noqa: F401
     audit_ask, audit_pack, mirror_warning, shelf_media,
 )
 from .pack_claim import (
-    Claim, ask_clause, compose_caption, needs_action, product_description,
-    render_clause, substitute_clause,
+    MOVING_KINDS, Claim, ask_clause, compose_caption, needs_action,
+    product_description, render_clause, substitute_clause,
 )
 from .pack_pricing import (
     MAX_ITEMS, MIN_ITEMS, RUNG_STICKER_CENTS, DEFAULT_STICKER_CENTS,
-    PACK_ATTR_KIND, negotiate_pack, rank_by_tier, spend_bounds,
+    PACK_ATTR_KIND, TIER_RANK, negotiate_pack, rank_by_tier, spend_bounds,
 )
+
+SELL_BUNDLES = ("shoot", "fill")
+SELL_NEAREST_MODES = ("off", "plain", "note")
 
 log = logging.getLogger("of-relay.automation.pack_sender")
 
@@ -382,7 +385,8 @@ class _Priced:
 async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
                              item: CatalogItem, cfg: dict,
                              empty: PackPlan, *,
-                             min_items: int = MIN_ITEMS) -> _Priced:
+                             min_items: int = MIN_ITEMS,
+                             desired_count: int | None = None) -> _Priced:
     """Quote the fan, then fill the quote with content. Identical for every source.
 
     🚨 This is the half `plan_ask` used to COPY from `plan_pack`. Ten of the two
@@ -398,7 +402,7 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
     returns.
     """
     pack = await negotiate_pack(account_id, fan_id, item, avail_ids, cfg,
-                                min_items=min_items)
+                                min_items=min_items, desired_count=desired_count)
     if pack.refusal == REFUSE_NO_PRICE:
         return _Priced([], 0, 0, item.id,
                        replace(empty, item_id=item.id, refusal=REFUSE_NO_PRICE))
@@ -585,8 +589,235 @@ class _AskEnding:
 # that got an account deleted — and it still binds a real ask. A substitute is
 # not a pack, though: it is the one honest clip she has, and refusing to send it
 # under a pack's floor is how this lane goes quiet again.
+def _plain_substitute_clause(kinds: list[str], _subject: str | None,
+                             action: str = "") -> Claim:
+    # Plain substitute: drop the missed subject completely so it never promises
+    # what wasn't matched, and describe only what is actually attached.
+    return ask_clause(kinds, None, action)
+
+
 _FITS = _AskEnding(MIN_ITEMS, ask_clause, False)
 _SUBSTITUTE = _AskEnding(1, substitute_clause, True)
+_SUBSTITUTE_PLAIN = _AskEnding(1, _plain_substitute_clause, False)
+
+
+async def _item_meta(account_id: str, media_ids: list[int]) -> dict[int, tuple[str, str, str, str]]:
+    """media_id -> (kind, explicitness_tier, content_hash, script_id)."""
+    if not media_ids:
+        return {}
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(VaultItem.media_id, VaultItem.kind, VaultItem.explicitness_tier,
+                   VaultItem.content_hash, VaultItem.script_id).where(
+                VaultItem.account_id == str(account_id),
+                VaultItem.media_id.in_(media_ids),
+                VaultItem.removed_at.is_(None))
+        )).all()
+    return {
+        int(m): (
+            str(k or "photo").strip().lower(),
+            str(t or "suggestive").strip().lower(),
+            str(h or "").strip(),
+            str(sid or "").strip(),
+        )
+        for m, k, t, h, sid in rows
+    }
+
+
+def _dedupe_hashes(ids: list[int], meta: dict[int, tuple[str, str, str, str]]) -> list[int]:
+    out: list[int] = []
+    seen_h: set[str] = set()
+    for mid in ids:
+        h = meta.get(mid, ("", "", "", ""))[2]
+        if h and h in seen_h:
+            continue
+        if h:
+            seen_h.add(h)
+        out.append(mid)
+    return out
+
+
+async def _sql_tier_fill(account_id: str, *, kind: str, max_rank: int,
+                         same_rank: bool, exclude: set[int],
+                         limit: int) -> list[int]:
+    allowed_tiers = [
+        t for t, r in TIER_RANK.items()
+        if (r == max_rank if same_rank else r <= max_rank)
+    ]
+    async with get_session() as s:
+        q = select(VaultItem.media_id).where(
+            VaultItem.account_id == str(account_id),
+            VaultItem.removed_at.is_(None),
+            VaultItem.kind == kind,
+            VaultItem.describe_status == "described",
+        )
+        if allowed_tiers:
+            q = q.where(VaultItem.explicitness_tier.in_(allowed_tiers))
+        rows = (await s.execute(
+            q.order_by(VaultItem.created_at.desc()).limit(max(limit * 4, 40))
+        )).scalars().all()
+    return [int(m) for m in rows if int(m) not in exclude][:limit * 2]
+
+
+async def _bundle_candidates(
+    account_id: str,
+    fan_id: int,
+    contract: content_resolver.Contract,
+    avail_ids: list[int],
+    bought: set[int],
+    cfg: dict,
+    *,
+    base_min_items: int,
+    is_substitute: bool = False,
+) -> tuple[list[int], int | None, int]:
+    """Build a shoot-coherent, auto-filled PPV bundle when `sell_bundle="fill"`
+    or `sell_count` is active. Returns `(ordered_ids, desired_count, eff_min)`."""
+    bundle_mode = str(cfg.get("sell_bundle") or "shoot").strip().lower()
+    use_count = bool(cfg.get("sell_count", False))
+    req_count = content_contract.asked_count(contract.quote) if use_count else None
+    if bundle_mode != "fill" and req_count is None:
+        return avail_ids, None, base_min_items
+    if not avail_ids:
+        return avail_ids, None, base_min_items
+
+    meta = await _item_meta(account_id, avail_ids)
+    deduped = _dedupe_hashes(avail_ids, meta)
+    if not deduped:
+        return avail_ids, None, base_min_items
+
+    anchor = deduped[0]
+    a_kind, a_tier, a_hash, a_script = meta.get(anchor, ("photo", "suggestive", "", ""))
+    a_rank = TIER_RANK.get(a_tier, 1)
+    generic = is_substitute or (contract.is_ask and not (contract.subject or contract.category))
+    seen_hashes: set[str] = {a_hash} if a_hash else set()
+
+    def _tier_ok(mid: int) -> bool:
+        t = meta.get(mid, ("photo", "suggestive", "", ""))[1]
+        r = TIER_RANK.get(t, 1)
+        return (r == a_rank) if generic else (r <= a_rank)
+
+    def _append_unique(target_list: list[int], candidates: list[int],
+                       extra_meta: dict[int, tuple[str, str, str, str]],
+                       cap: int) -> None:
+        have = set(target_list)
+        for mid in candidates:
+            if len(target_list) >= cap:
+                break
+            if mid in have:
+                continue
+            h = extra_meta.get(mid, meta.get(mid, ("", "", "", "")))[2]
+            if h and h in seen_hashes:
+                continue
+            if h:
+                seen_hashes.add(h)
+            target_list.append(mid)
+            have.add(mid)
+
+    if a_kind in MOVING_KINDS:
+        if req_count is None:
+            return deduped, None, base_min_items
+        chosen = [anchor]
+        all_vids = [
+            m for m in deduped[1:]
+            if meta.get(m, ("photo", "", "", ""))[0] in MOVING_KINDS
+        ]
+        # Prefer matched videos at/under anchor's tier first; fall back to higher-tier
+        # matched videos rather than starving an explicit multi-video ask.
+        more_vids = [m for m in all_vids if _tier_ok(m)] + [m for m in all_vids if not _tier_ok(m)]
+        _append_unique(chosen, more_vids, meta, req_count)
+        if bundle_mode == "fill" and len(chosen) < req_count and not contract.strict:
+            sim = vault_meaning.similar_pieces(
+                account_id, anchor, exclude=bought | set(chosen),
+                media_kind="video", same_tier_only=generic,
+                company=contract.company, limit=req_count * 3,
+            )
+            if not sim:
+                sim = await _sql_tier_fill(
+                    account_id, kind="video", max_rank=a_rank,
+                    same_rank=generic, exclude=bought | set(chosen),
+                    limit=req_count * 2,
+                )
+            if sim:
+                sim_live = await _live_of_kind(account_id, sim, "video")
+                if not contract.company:
+                    sim_live = await content_resolver.solo_only(account_id, sim_live)
+                sim_meta = await _item_meta(account_id, sim_live)
+                _append_unique(chosen, sim_live, sim_meta, req_count)
+        eff_min = 1 if is_substitute else min(base_min_items, req_count)
+        return chosen, len(chosen), eff_min
+
+    if bundle_mode != "fill":
+        assert req_count is not None
+        photos = [m for m in deduped if meta.get(m, ("photo", "", "", ""))[0] == "photo"]
+        pick_pool = photos if len(photos) >= req_count else deduped
+        eff_min = 1 if is_substitute else min(base_min_items, req_count)
+        return pick_pool, min(req_count, len(pick_pool)), eff_min
+
+    min_p = max(2, min(5, int(cfg.get("sell_bundle_min_photos") or 3)))
+    max_p = max(min_p, min(10, int(cfg.get("sell_bundle_max_photos") or 5)))
+    target_n = min(max_p, max(min_p, req_count or min_p))
+    chosen = [anchor]
+
+    mates_in_pool = vault_meaning.shoot_mates(
+        account_id, anchor, allowed_ids=deduped, exclude=bought,
+        media_kind="photo", same_tier_only=generic,
+        company=contract.company, limit=max_p - 1,
+    )
+    if not mates_in_pool and a_script:
+        mates_in_pool = [
+            m for m in deduped[1:]
+            if meta.get(m, ("photo", "", "", ""))[0] == "photo"
+            and meta.get(m, ("", "", "", ""))[3] == a_script
+            and _tier_ok(m)
+        ]
+    _append_unique(chosen, mates_in_pool, meta, max_p)
+
+    if len(chosen) < target_n:
+        all_rest = [
+            m for m in deduped[1:]
+            if m not in chosen
+            and meta.get(m, ("photo", "", "", ""))[0] == "photo"
+        ]
+        rest_photos = [m for m in all_rest if _tier_ok(m)] + [m for m in all_rest if not _tier_ok(m)]
+        if rest_photos:
+            sim_order = vault_meaning.similar_pieces(
+                account_id, anchor, allowed_ids=rest_photos, exclude=bought | set(chosen),
+                media_kind="photo", same_tier_only=generic,
+                company=contract.company, limit=len(rest_photos),
+            )
+            ordered = sim_order + [m for m in rest_photos if m not in set(sim_order)]
+            _append_unique(chosen, ordered, meta, target_n)
+
+    if len(chosen) < target_n and not contract.strict:
+        extra_cands = vault_meaning.shoot_mates(
+            account_id, anchor, allowed_ids=None, exclude=bought | set(chosen),
+            media_kind="photo", same_tier_only=generic,
+            company=contract.company, limit=target_n * 2,
+        )
+        sim_extra = vault_meaning.similar_pieces(
+            account_id, anchor, allowed_ids=None,
+            exclude=bought | set(chosen) | set(extra_cands),
+            media_kind="photo", same_tier_only=generic,
+            company=contract.company, limit=target_n * 3,
+        )
+        fill_raw = extra_cands + sim_extra
+        if not fill_raw:
+            fill_raw = await _sql_tier_fill(
+                account_id, kind="photo", max_rank=a_rank,
+                same_rank=generic, exclude=bought | set(chosen),
+                limit=target_n * 2,
+            )
+        if fill_raw:
+            # Preserve shoot-mate -> semantic-similarity order instead of letting
+            # `rank_by_tier` hoist unrelated lower-tier photos ahead of shoot mates.
+            fill_live = await _live_of_kind(account_id, fill_raw, "photo")
+            if not contract.company:
+                fill_live = await content_resolver.solo_only(account_id, fill_live)
+            fill_meta = await _item_meta(account_id, fill_live)
+            _append_unique(chosen, fill_live, fill_meta, target_n)
+
+    eff_min = 1 if is_substitute else min(base_min_items, min_p)
+    return chosen, len(chosen), eff_min
 
 
 async def _kind_list(account_id: str, media: list[int]) -> list[str]:
@@ -628,7 +859,8 @@ async def _plan_ask_from(account_id: str, fan_id: int,
                          contract: content_resolver.Contract,
                          media_ids: list[int], cfg: dict, empty: PackPlan,
                          ending: _AskEnding, *,
-                         item_tag: str = ASK_ITEM_TAG) -> PackPlan:
+                         item_tag: str = ASK_ITEM_TAG,
+                         bought: set[int] | None = None) -> PackPlan:
     """Price and caption resolved ids. The one spine both endings ride.
 
     `media_kind` is not passed to `_available`: the resolver has already
@@ -640,18 +872,26 @@ async def _plan_ask_from(account_id: str, fan_id: int,
     """
     avail_ids = await _available(account_id, fan_id, media_ids,
                                  company=contract.company)
-    if len(avail_ids) < ending.min_items:
+    bought_set = bought if bought is not None else await _bought_media(account_id, fan_id)
+    avail_ids, desired_count, eff_min = await _bundle_candidates(
+        account_id, fan_id, contract, avail_ids, bought_set, cfg,
+        base_min_items=ending.min_items,
+        is_substitute=(ending is not _FITS),
+    )
+    if len(avail_ids) < eff_min:
         return replace(empty, refusal=REFUSE_TOO_THIN,
                        detail=f"{len(avail_ids)} un-bought")
 
     item = await ensure_ask_item(account_id, tag=item_tag)
     priced = await _price_and_compose(account_id, fan_id, avail_ids, item, cfg,
-                                      empty, min_items=ending.min_items)
+                                      empty, min_items=eff_min,
+                                      desired_count=desired_count)
     if priced.refusal is not None:
         return priced.refusal
 
+    claim_subject = None if ending is _SUBSTITUTE_PLAIN else contract.subject
     claim = await _ask_claim(account_id, fan_id, priced.media,
-                             subject=contract.subject,
+                             subject=claim_subject,
                              substitute=ending.substitute, clause=ending.clause)
     # ⚠️ No previews. `plan_pack` draws them from the `tease` rung, and a
     # vault-wide ask has no rung to draw from. Attaching an arbitrary vault item
@@ -697,11 +937,11 @@ async def plan_ask(account_id: str, fan_id: int,
     # that ranking the price actually buys.
     res = await content_resolver.resolve(
         str(account_id), int(fan_id), count=MAX_ITEMS, seen=bought,
-        contract=contract, require_curated=False)
+        contract=contract, require_curated=False, cfg=cfg)
     if res.ok:
         return await _plan_ask_from(account_id, fan_id, contract,
                                     res.media_ids, cfg, empty, _FITS,
-                                    item_tag=item_tag)
+                                    item_tag=item_tag, bought=bought)
 
     # 🚨 "i don't have that, but this is close" — the 2026-08-11 operator ruling,
     # finally reaching a fan. Until now every refusal here returned nothing and
@@ -725,16 +965,22 @@ async def plan_ask(account_id: str, fan_id: int,
     # his OnlyFans account, and wrote "Goodbye, you stupid liar." For an exclusive
     # promise a substitute is not a recovery, it is a second deception, so a strict
     # ask still fails closed and the caller says something instead of sending it.
+    nearest_mode = str(cfg.get("sell_nearest") or "note").strip().lower()
+    if nearest_mode not in SELL_NEAREST_MODES:
+        nearest_mode = "note"
+    if contract.strict or nearest_mode == "off":
+        return replace(empty, refusal=REFUSE_RESOLVER, detail=res.refusal or "")
     alts = res.alternatives or await content_resolver.last_resort(
         str(account_id), int(fan_id), seen=bought, count=MAX_ITEMS)
-    if contract.strict or not alts:
+    if not alts:
         return replace(empty, refusal=REFUSE_RESOLVER, detail=res.refusal or "")
-    log.info("substitute for %r account=%s fan=%s (%s, %s from last_resort)",
-             contract.subject, account_id, fan_id, res.refusal,
+    sub_ending = _SUBSTITUTE_PLAIN if nearest_mode == "plain" else _SUBSTITUTE
+    log.info("substitute for %r account=%s fan=%s mode=%s (%s, %s from last_resort)",
+             contract.subject, account_id, fan_id, nearest_mode, res.refusal,
              "0" if res.alternatives else len(alts))
     return await _plan_ask_from(account_id, fan_id, contract,
-                                alts, cfg, empty, _SUBSTITUTE,
-                                item_tag=item_tag)
+                                alts, cfg, empty, sub_ending,
+                                item_tag=item_tag, bought=bought)
 
 
 # ── The send ────────────────────────────────────────────────────────
