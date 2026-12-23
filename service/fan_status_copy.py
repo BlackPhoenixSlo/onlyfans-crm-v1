@@ -180,11 +180,8 @@ def _ladder_and_rung(q: Any, cad: dict[str, Any] | None) -> tuple[list[float], i
     read off a stored verdict, so an operator editing the window moves this copy and
     the gate together. Same rule that keeps `rung` off `_Quota`."""
     c = cad or {}
-    has_paid = bool(getattr(q, "has_paid", False))
-    dry_h = float(q.dry_h or 0.0)
-    recent = _leash.quota_recent_buyer(c, has_paid=has_paid, dry_h=dry_h)
-    past = (not recent) and _leash.quota_past_buyer(c, has_paid=has_paid, dry_h=dry_h)
-    ladder = _leash.quota_ladder(c, recent_buyer=recent, past_buyer=past)
+    ladder, _, _ = _leash.quota_buyer_ladder(
+        c, has_paid=bool(getattr(q, "has_paid", False)), dry_h=float(q.dry_h or 0.0))
     return ladder, (_leash.quota_rung(q.dry_h, ladder) if ladder else -1)
 
 
@@ -243,16 +240,18 @@ def burst_badge(*, stopped: bool, tier: str, used: int, cap: int,
 
 
 def _quiet_steps_sentence(ladder: list[float], rung: int, wait: str, *,
-                          recent_buyer: bool = False,
-                          past_buyer_days: int = 0) -> str:
+                          buyer_tier: str = "default",
+                          tier_days: int = 0) -> str:
     """Where he stands on the cyclic backoff ladder, in words. '' with no ladder."""
     if rung < 0:
         return ""
-    if recent_buyer:
+    if buyer_tier == "recent":
         why = (" He has paid inside the recent-buyer window, so he is on the SHORT ladder: "
                "a man with money on the board is not made to wait days.")
-    elif past_buyer_days > 0:
-        why = f" He has paid in the last {past_buyer_days} days, so the 72h wait is skipped."
+    elif buyer_tier == "mid" and tier_days > 0:
+        why = f" He has paid in the last {tier_days} days, so the 24h and 72h waits are skipped."
+    elif buyer_tier == "past" and tier_days > 0:
+        why = f" He has paid in the last {tier_days} days, so the 72h wait is skipped."
     else:
         why = ""
     if len(ladder) == 1:
@@ -285,12 +284,10 @@ def daily_quota_badge(q: Any, *, enforced: bool, cad: dict[str, Any] | None = No
     fix is to say WHICH number this is, not to imply it caused the hold."""
     if not (q.hold and enforced):
         return None
-    ladder, rung = _ladder_and_rung(q, cad)
-    has_paid = bool(getattr(q, "has_paid", False))
-    dry_h = float(q.dry_h or 0.0)
-    recent = _leash.quota_recent_buyer(cad or {}, has_paid=has_paid, dry_h=dry_h)
-    past = (not recent) and _leash.quota_past_buyer(cad or {}, has_paid=has_paid, dry_h=dry_h)
-    past_days = int((cad or {}).get("quota_past_buyer_days") or 0) if past else 0
+    ladder, buyer_tier, tier_days = _leash.quota_buyer_ladder(
+        cad or {}, has_paid=bool(getattr(q, "has_paid", False)),
+        dry_h=float(q.dry_h or 0.0))
+    rung = _leash.quota_rung(q.dry_h, ladder) if ladder else -1
     # `:g` alone printed SIX significant figures of a jittered float — the step is
     # multiplied by a random ±25%, so a live thread read "She goes quiet for 3.58587h".
     # Round first, then `:g`, so 24.0 still prints as "24" and not "24.0".
@@ -311,7 +308,7 @@ def daily_quota_badge(q: Any, *, enforced: bool, cad: dict[str, Any] | None = No
                  f"{opened} The thread stays quiet for {wait} counted from the "
                  f"ACCOUNT'S OWN last reply — a manual message or a mass send does not "
                  f"move it — then the thread opens again."
-                 f"{_quiet_steps_sentence(ladder, rung, wait, recent_buyer=recent, past_buyer_days=past_days)}"
+                 f"{_quiet_steps_sentence(ladder, rung, wait, buyer_tier=buyer_tier, tier_days=tier_days)}"
                  f" This slows the thread "
                  f"down, it never stops it. A purchase reopens his day on the spot — "
                  f"the count restarts from the moment he pays, so he is answered on "

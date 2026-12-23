@@ -403,32 +403,57 @@ def quota_recent_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
     return bool(has_paid and days > 0 and dry_h <= days * 24.0)
 
 
-def quota_past_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
-    """Has this fan paid inside `quota_past_buyer_days` (default 180d)?
+def quota_mid_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
+    """Has this fan paid inside `quota_mid_buyer_days` (default 90d / 3 months)?"""
+    days = float(cad.get("quota_mid_buyer_days") or 0)
+    return bool(has_paid and days > 0 and dry_h <= days * 24.0)
 
-    Uses the same frozen `(has_paid, dry_h)` pair as `quota_recent_buyer` so the gate
-    and the drawer never disagree and a waiting fan cannot be reclassified mid-hold.
-    0 days disables this tier."""
+
+def quota_past_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
+    """Has this fan paid inside `quota_past_buyer_days` (default 180d / 6 months)?"""
     days = float(cad.get("quota_past_buyer_days") or 0)
     return bool(has_paid and days > 0 and dry_h <= days * 24.0)
 
 
+_MID_BUYER_SKIP_HOURS = 24.0
 _PAST_BUYER_SKIP_HOURS = 72.0
 
 
 def quota_ladder(cad: Any, *, recent_buyer: bool = False,
+                 mid_buyer: bool = False,
                  past_buyer: bool = False) -> list[float]:
-    """The backoff rungs as configured, cleaned of blanks and non-positives. One
-    reader, so the gate and the status copy cannot disagree about which rungs exist.
+    """The backoff rungs as configured, cleaned of blanks and non-positives.
 
-    - `recent_buyer`: walks `quota_backoff_hours_recent_buyer` (short ladder, e.g. [4]).
-    - `past_buyer`: walks `quota_backoff_hours` with 72h+ rungs skipped ([4, 12, 24]).
-    - Otherwise: walks the full `quota_backoff_hours` ([4, 12, 24, 72])."""
+    - `recent_buyer` (<= 8d): `quota_backoff_hours_recent_buyer` ([4]).
+    - `mid_buyer` (<= 90d): `quota_backoff_hours` with 24h+ skipped ([4, 12]).
+    - `past_buyer` (<= 180d): `quota_backoff_hours` with 72h+ skipped ([4, 12, 24]).
+    - Otherwise: full `quota_backoff_hours` ([4, 12, 24, 72])."""
     key = "quota_backoff_hours_recent_buyer" if recent_buyer else "quota_backoff_hours"
     rungs = [float(h) for h in (cad.get(key) or ()) if float(h or 0) > 0]
-    if not recent_buyer and past_buyer:
-        rungs = [h for h in rungs if h < _PAST_BUYER_SKIP_HOURS]
+    if not recent_buyer:
+        if mid_buyer:
+            rungs = [h for h in rungs if h < _MID_BUYER_SKIP_HOURS]
+        elif past_buyer:
+            rungs = [h for h in rungs if h < _PAST_BUYER_SKIP_HOURS]
     return rungs
+
+
+def quota_buyer_ladder(cad: Any, *, has_paid: bool,
+                       dry_h: float) -> tuple[list[float], str, int]:
+    """Single source of truth for which backoff ladder a fan walks.
+
+    Returns `(ladder, tier, tier_days)` where `tier` is one of
+    `'recent' | 'mid' | 'past' | 'default'`."""
+    if quota_recent_buyer(cad, has_paid=has_paid, dry_h=dry_h):
+        return (quota_ladder(cad, recent_buyer=True),
+                "recent", int(cad.get("quota_recent_buyer_days") or 0))
+    if quota_mid_buyer(cad, has_paid=has_paid, dry_h=dry_h):
+        return (quota_ladder(cad, mid_buyer=True),
+                "mid", int(cad.get("quota_mid_buyer_days") or 0))
+    if quota_past_buyer(cad, has_paid=has_paid, dry_h=dry_h):
+        return (quota_ladder(cad, past_buyer=True),
+                "past", int(cad.get("quota_past_buyer_days") or 0))
+    return (quota_ladder(cad), "default", 0)
 
 
 def quota_rung(dry_h: float, ladder: list[float]) -> int:
@@ -638,9 +663,7 @@ def _quota_gate(c: LeashCand, *, spend_quota: int | None, money_at: datetime | N
     # the default shape, for anything past 40h dry. There is no glide between them, and
     # there should not be a third ladder to build one: widen the window if it lands too
     # hard.
-    recent = quota_recent_buyer(cad, has_paid=has_paid, dry_h=dry_h)
-    past = (not recent) and quota_past_buyer(cad, has_paid=has_paid, dry_h=dry_h)
-    ladder = quota_ladder(cad, recent_buyer=recent, past_buyer=past)
+    ladder, _, _ = quota_buyer_ladder(cad, has_paid=has_paid, dry_h=dry_h)
     if not ladder:                                   # no ladder ⇒ nothing to serve
         return _Quota(quota=quota, used=used, reason=QUOTA_NO_LADDER,
                       dry_h=dry_h, has_paid=has_paid, runway_left=runway_left)

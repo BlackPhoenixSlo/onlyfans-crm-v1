@@ -114,6 +114,7 @@ _INT_KNOBS = {
     # Days since his last money event inside which a fan walks the SHORT backoff
     # ladder instead of the long non-payer one. 0 retires the split entirely.
     "quota_recent_buyer_days": (0, 365),
+    "quota_mid_buyer_days": (0, 3650),
     "quota_past_buyer_days": (0, 3650),
     # The per-fan runway: HER replies to this fan before any ceiling applies. 0 retires
     # the runway (the quota then applies from his first reply) — set it deliberately.
