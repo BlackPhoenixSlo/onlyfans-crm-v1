@@ -30,9 +30,11 @@ _CLOTHING_ASK = (
     ("3. Only what is VISIBLE. If you cannot tell, leave it out.\n\n",
      "3. Only what is VISIBLE. If you cannot tell, leave it out.\n"
      "4. clothing_items: each garment she wears as a short literal item with its colour or material "
-     "(e.g. \"black lace bra\", \"white cotton t-shirt\"); [] when she wears nothing.\n\n"),
+     "(e.g. \"black lace bra\", \"white cotton t-shirt\"); [] when she wears nothing.\n"
+     "5. people_count: integer count of distinct people visible in the frame (a mirror reflection or "
+     "poster of the same person is still 1; count another person's visible hand, body, or penis as 2).\n\n"),
     ('{"description": "<2-3 sentences>"}',
-     '{"description": "<2-3 sentences>", "clothing_items": ["<literal garment, with colour/material>"]}'),
+     '{"description": "<2-3 sentences>", "clothing_items": ["<literal garment, with colour/material>"], "people_count": 1}'),
 )
 PROSE_PROMPT = PROSE_BENCH
 for _old, _new in _CLOTHING_ASK:
@@ -205,7 +207,85 @@ def _top(C: Mapping[str, Any], q: str) -> str:
     return max(p, key=p.get) if p else ""
 
 
-def prose_fields(jev: Mapping[str, Any], F: list[Fact], q: Mapping[str, Any]) -> dict[str, Any]:
+_MULTI_PERSON_RE = re.compile(
+    r"\b("
+    r"(two|three|four|five|multiple|several|other)\s+(women|men|people|individuals|girls|females|males|persons|subjects|figures|bodies|dancers|performers)"
+    r"|a\s+(man|male|guy|partner|second\s+(woman|man|person|individual|girl|figure|female|male))"
+    r"|another\s+(woman|man|person|individual|figure|female|male|girl|body|hand)"
+    r"|the\s+other\s+(woman|man|person|individual|girl|figure|female|male)"
+    r"|second\s+(woman|man|person|individual|girl|figure)"
+    r"|a\s+person\b[^.!?]{0,60}\b(holds|holding|grips|gripping|touches|touching|rubs|rubbing|kisses|kissing|behind|beside|next\s+to)\s+her\b"
+    r"|(?:with\s+)?a\s+(?:tattooed\s+|male\s+|man's\s+|second\s+)?hand\s+(?:is|rests|grips|gripping|holds|holding|touches|touching|presses|pressing|positioned|placed|visible|on\s+her)"
+    r"|man's|male's|partner's|someone\s+else|someone's"
+    r"|his\s+(penis|cock|dick|hand|hands|mouth|body|legs|thighs|hips|waist|arm|arms|chest|back|face|fingers)"
+    r"|penis|cock|shaft|scrotum|testicles|balls"
+    r"|oral\s+sex|blowjob|fellatio|handjob|footjob|intercourse|doggy\s*style|cowgirl|missionary|cunnilingus"
+    r"|each\s+(woman|holding|wearing)|one\s+woman.{0,50}(other|second)\s+woman"
+    r"|couple|threesome|group\s+of|crowd|audience|onlookers|bystanders|patrons|spectators"
+    r"|collage\s+of"
+    r")\b",
+    re.I,
+)
+
+
+def desc_multi_person(desc: str | None) -> bool:
+    return bool(desc and _MULTI_PERSON_RE.search(desc))
+
+
+def _parsed_people_count(parsed: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(parsed, Mapping):
+        return None
+    raw = parsed.get("people_count")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(n, 20))
+
+
+def _resolve_people(jev: Mapping[str, Any], F: list[Fact],
+                    parsed: Mapping[str, Any] | None, desc: str) -> int:
+    # Jev's people_count head regularly reads mirror reflections and stage/beach
+    # backgrounds as two_or_more; trust Qwen's people_count + prose evidence first.
+    if desc_multi_person(desc):
+        pc = _parsed_people_count(parsed)
+        return max(pc, 2) if pc is not None else 2
+    fv = {f: v for f, v, _ in F}
+    if fv.get("people") == "one":
+        return 1
+    pc = _parsed_people_count(parsed)
+    if pc is not None:
+        return pc
+    jev_n = _PEOPLE.get(_top(jev.get("C") or {}, "people_count"), 1)
+    if jev_n >= 2 and desc.strip():
+        return 1
+    return jev_n
+
+
+def _primary_folder(tags: Mapping[str, Any], lane: str, pen: str,
+                    outfit: str, people: int) -> str:
+    if tags.get("feet_focus") == "y":
+        return "feet"
+    if people >= 2:
+        return "sex_with_partner"
+    if pen in ("toy", "fingers"):
+        return "solo_toy" if pen == "toy" else "solo_fingering"
+    if lane == "$50":
+        return "nude_stills"
+    if lane == "$10":
+        return "boobs"
+    if outfit in ("lingerie_or_bodysuit", "swimwear", "topless_with_bottoms"):
+        return "lingerie"
+    if outfit == "everyday_clothes":
+        return "sfw_selfie"
+    return "solo_tease"
+
+
+def prose_fields(jev: Mapping[str, Any], F: list[Fact], q: Mapping[str, Any],
+                 *, parsed: Mapping[str, Any] | None = None,
+                 desc: str = "") -> dict[str, Any]:
     tags, C = jev.get("tags") or {}, jev.get("C") or {}
     fv = {f: v for f, v, _ in F}
     r = vault_jev_flags.reading(jev)
@@ -214,23 +294,8 @@ def prose_fields(jev: Mapping[str, Any], F: list[Fact], q: Mapping[str, Any]) ->
     lane = str(jev.get("lane"))
     paid = lane in vault_jev_flags.EXPLICITNESS
     pen = str(q.get("penetration") or "none")
-    people = _PEOPLE.get(_top(C, "people_count"), 1)
-    if tags.get("feet_focus") == "y":
-        folder = "feet"
-    elif people >= 2:
-        folder = "sex_with_partner"
-    elif pen in ("toy", "fingers"):
-        folder = "solo_toy" if pen == "toy" else "solo_fingering"
-    elif lane == "$50":
-        folder = "nude_stills"
-    elif lane == "$10":
-        folder = "boobs"
-    elif outfit in ("lingerie_or_bodysuit", "swimwear", "topless_with_bottoms"):
-        folder = "lingerie"
-    elif outfit == "everyday_clothes":
-        folder = "sfw_selfie"
-    else:
-        folder = "solo_tease"
+    people = _resolve_people(jev, F, parsed, desc)
+    folder = _primary_folder(tags, lane, pen, outfit, people)
     words = [str(tags[k]) for k in _TAG_CHOICES if tags.get(k) not in (None, "", "other")]
     words += [k for k in (jev.get("P") or {}) if tags.get(k) == "y"]
     out: dict[str, Any] = {
@@ -253,6 +318,38 @@ def prose_fields(jev: Mapping[str, Any], F: list[Fact], q: Mapping[str, Any]) ->
     if fv.get("mirror") == "y":
         out["camera"] = "mirror"
     return out
+
+
+def reconcile_people(fields: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Recompute people_count / partner_visible / primary_folder on an existing
+    PROSE-described item using its stored `_jev` + `description`. Returns a new
+    dict only when something changed, else None."""
+    if not isinstance(fields, Mapping):
+        return None
+    dmeta = fields.get(DESCRIBE_KEY)
+    jev = fields.get(vault_jev_rules.JEV_KEY)
+    if not (isinstance(dmeta, Mapping) and dmeta.get("path") == PROSE and feedable(jev)):
+        return None
+    desc = str(fields.get("description") or "")
+    if not desc.strip():
+        return None
+    F = facts(jev)
+    people = _resolve_people(jev, F, None, desc)
+    partner = people >= 2
+    tags, C = jev.get("tags") or {}, jev.get("C") or {}
+    folder = _primary_folder(
+        tags, str(jev.get("lane")), str(fields.get("penetration") or "none"),
+        _top(C, "outfit"), people,
+    )
+    if (fields.get("people_count") == people
+            and fields.get("partner_visible") is partner
+            and fields.get("primary_folder") == folder):
+        return None
+    updated = dict(fields)
+    updated["people_count"] = people
+    updated["partner_visible"] = partner
+    updated["primary_folder"] = folder
+    return updated
 
 
 NEG = re.compile(r"\b(no|not|n't|never|without|covered|covering|covers|cover|hidden|hides|hiding|obscur\w*|conceal\w*|block\w*|cropped|out of (the )?frame|under(neath)?|beneath|behind|through (the|her|a)|sheer|see-through|outline)\b", re.I)
@@ -370,9 +467,14 @@ def garments(raw: Any) -> list[str]:
 
 def prose_answer(parsed: Mapping[str, Any], jev: Mapping[str, Any]) -> dict[str, Any]:
     F = facts(jev); q = jev_struct(jev, F)
-    out = {**prose_fields(jev, F, q), **q}
+    desc, _ = scrub(str((parsed or {}).get("description") or ""), q, F)
+    base = prose_fields(jev, F, q, parsed=parsed, desc=desc)
+    out = {**base, **q}
+    out["people_count"] = base["people_count"]
+    out["partner_visible"] = base["partner_visible"]
+    out["primary_folder"] = base["primary_folder"]
     out["clothing_items"] = garments((parsed or {}).get("clothing_items"))
-    out["description"], _ = scrub(str((parsed or {}).get("description") or ""), out, F)
+    out["description"] = desc
     return out
 
 
