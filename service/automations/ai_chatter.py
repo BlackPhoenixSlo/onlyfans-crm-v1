@@ -680,6 +680,8 @@ _DEFAULTS: dict = {
     # behaviour); an empty list means a recent buyer is never held at all.
     "quota_recent_buyer_days": 8,
     "quota_backoff_hours_recent_buyer": [4],
+    # Paid within half a year (180d) but outside recent-buyer: skip the 72h step, keep [4, 12, 24].
+    "quota_past_buyer_days": 180,
     # The other side of the coin: fans who DO spend get a BIGGER daily quota, never a
     # smaller one. Same {days, min_cents} shape as msg_limits_by_spend, same rolling
     # windows, same max-never-min rule — the effective quota is the HIGHEST match, and

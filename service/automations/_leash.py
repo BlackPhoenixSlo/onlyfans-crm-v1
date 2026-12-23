@@ -403,22 +403,32 @@ def quota_recent_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
     return bool(has_paid and days > 0 and dry_h <= days * 24.0)
 
 
-def quota_ladder(cad: Any, *, recent_buyer: bool = False) -> list[float]:
+def quota_past_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
+    """Has this fan paid inside `quota_past_buyer_days` (default 180d)?
+
+    Uses the same frozen `(has_paid, dry_h)` pair as `quota_recent_buyer` so the gate
+    and the drawer never disagree and a waiting fan cannot be reclassified mid-hold.
+    0 days disables this tier."""
+    days = float(cad.get("quota_past_buyer_days") or 0)
+    return bool(has_paid and days > 0 and dry_h <= days * 24.0)
+
+
+_PAST_BUYER_SKIP_HOURS = 72.0
+
+
+def quota_ladder(cad: Any, *, recent_buyer: bool = False,
+                 past_buyer: bool = False) -> list[float]:
     """The backoff rungs as configured, cleaned of blanks and non-positives. One
     reader, so the gate and the status copy cannot disagree about which rungs exist.
 
-    TWO ladders, picked by `recent_buyer`. The long one is a NON-PAYER's leash and its
-    shape only reads as one: the bands are as wide as their own rungs (see
-    `quota_rung`), so on [4, 12, 24, 72] a mere 40h of dry time already lands a fan on
-    the 72h rung. Aimed at a man who paid the day before yesterday that is a
-    punishment for buying — live, a $10 fan whose spending had LIFTED his ration to
-    25/day went 82.5h dark the moment he used it, 2.1 days after his purchase.
-
-    An EMPTY ladder is legal on either side and means what it always means here:
-    nothing to serve, so that cohort is never held at all."""
+    - `recent_buyer`: walks `quota_backoff_hours_recent_buyer` (short ladder, e.g. [4]).
+    - `past_buyer`: walks `quota_backoff_hours` with 72h+ rungs skipped ([4, 12, 24]).
+    - Otherwise: walks the full `quota_backoff_hours` ([4, 12, 24, 72])."""
     key = "quota_backoff_hours_recent_buyer" if recent_buyer else "quota_backoff_hours"
-    return [float(h) for h in (cad.get(key) or ())
-            if float(h or 0) > 0]
+    rungs = [float(h) for h in (cad.get(key) or ()) if float(h or 0) > 0]
+    if not recent_buyer and past_buyer:
+        rungs = [h for h in rungs if h < _PAST_BUYER_SKIP_HOURS]
+    return rungs
 
 
 def quota_rung(dry_h: float, ladder: list[float]) -> int:
@@ -628,8 +638,9 @@ def _quota_gate(c: LeashCand, *, spend_quota: int | None, money_at: datetime | N
     # the default shape, for anything past 40h dry. There is no glide between them, and
     # there should not be a third ladder to build one: widen the window if it lands too
     # hard.
-    ladder = quota_ladder(cad, recent_buyer=quota_recent_buyer(
-        cad, has_paid=has_paid, dry_h=dry_h))
+    recent = quota_recent_buyer(cad, has_paid=has_paid, dry_h=dry_h)
+    past = (not recent) and quota_past_buyer(cad, has_paid=has_paid, dry_h=dry_h)
+    ladder = quota_ladder(cad, recent_buyer=recent, past_buyer=past)
     if not ladder:                                   # no ladder ⇒ nothing to serve
         return _Quota(quota=quota, used=used, reason=QUOTA_NO_LADDER,
                       dry_h=dry_h, has_paid=has_paid, runway_left=runway_left)
