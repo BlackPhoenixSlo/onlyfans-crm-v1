@@ -613,7 +613,7 @@ export default function BrainPanel() {
   const languages = cfgQ.data?.languages ?? [{ code: "en", label: "English" }];
   // What an empty "Username to tag" box resolves to — served by the API so the
   // placeholder shown is the default that actually runs.
-  const cotagDefault = cfgQ.data?.cotag_default_username ?? "jakabasej";
+  const cotagDefault = cfgQ.data?.cotag_default_username || "";
   // Resolve the SAVED slot image ids (and the two preview image ids) back to
   // VaultMedia so the slots/preview render real thumbnails on load — mediaCache
   // only ever holds images the operator just picked this session. The lookup
@@ -1395,10 +1395,12 @@ export default function BrainPanel() {
               <Input
                 value={form.cotag_username ?? ""}
                 onChange={(e) => set("cotag_username", e.target.value)}
-                placeholder={`@${cotagDefault} (default)`}
+                placeholder={cotagDefault ? `@${cotagDefault} (default)` : "@handle (off when empty)"}
               />
               <span className="block text-[11px] text-fg-dim">
-                Leave empty to use the default, @{cotagDefault}.
+                {cotagDefault
+                  ? `Leave empty to use the default, @${cotagDefault}.`
+                  : "Leave empty to turn off auto-tagging on this account."}
               </span>
             </label>
           </div>

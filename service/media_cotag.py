@@ -29,7 +29,9 @@ Three things this module is deliberately paranoid about:
 
 Config (env, read live so a restart is not needed to change the handle):
   OF_COTAG_ENABLED   "0" kills the whole feature. Default on.
-  OF_COTAG_USERNAME  handle to tag. Default `jakabasej`.
+  OF_COTAG_USERNAME  optional global fallback handle. Default empty (opt-in per
+                     account via Brain `cotag_username`, so solo accounts never
+                     auto-tag another creator).
   OF_COTAG_USER_ID   numeric OF user id, skips the per-account lookup entirely.
                      Set this only if the SAME id is taggable from every
                      account — it is not validated against the friend list.
@@ -55,7 +57,10 @@ from typing import Any, Iterable
 
 log = logging.getLogger("of-relay.media_cotag")
 
-DEFAULT_HANDLE = "jakabasej"
+# Empty by default: co-performer tagging is opt-in per account via Brain
+# `cotag_username` (or explicit OF_COTAG_USERNAME env) so solo creators never
+# auto-tag an unrelated account under every PPV.
+DEFAULT_HANDLE = ""
 
 
 def fold_handle(raw: Any) -> str:
@@ -384,6 +389,8 @@ def cotags_for(client, media_files: Any) -> list[int]:
     account_id = str(getattr(client, "account_id", "") or "")
     if not account_id:
         return []
+    if _pinned_id() is None and not handle(account_id):
+        return []
     if not needs_cotag(account_id, media_files):
         return []
     uid = tag_user_id(client)
@@ -407,18 +414,19 @@ def story_mention(account_id: str, media_ids: Any) -> str | None:
     module's to own; a caller that wrapped this in its own try/except would be
     a second place deciding the same policy, free to drift from this one.
     """
+    want = ""
     try:
         if not enabled():
+            return None
+        want = handle(account_id)
+        if not want:
             return None
         if not str(account_id or "") or not needs_cotag(account_id, media_ids):
             return None
     except Exception:
         log.exception("cotag: story check failed — mentioning, because a check "
                       "we could not run is not evidence that she is alone")
-    # A blanked OF_COTAG_USERNAME means "nobody to tag" on BOTH paths — the
-    # userTags side already resolves it to no id, and falling back to the
-    # built-in default here would resurrect a handle the operator cleared.
-    want = handle(account_id)
+        want = want or handle(account_id)
     return f"@{want}" if want else None
 
 
