@@ -191,13 +191,8 @@ function dailyChip(d: NonNullable<AiStatus["cadence"]["daily"]>): Chip | null {
   // badge beside it says how long the step lasts.
   const where = d.held && d.rung != null && d.ladder_hours && d.ladder_hours.length > 1
     ? ` · step ${d.rung + 1} of ${d.ladder_hours.length}` : "";
-  // The counter and the hold can disagree, and only one way round: the quota day
-  // TUMBLES — it opens on a reply of hers and closes after 12h of her silence — so it
-  // usually rolls over under a fan who is mid-backoff. That is the moment someone reads
-  // a hold beside "0/25" and calls the strip broken, so the chip says it in words.
-  // ("today" was dropped from the text for the same reason: it is a calendar word for
-  // a window that is not a calendar day.) Same predicate, same sentence, as the badge
-  // that owns this state — `fan_status_copy.daily_quota_badge`.
+  // The quota window tumbles every 15h from her first reply, so it can roll over
+  // while a fan is still serving a longer backoff — explain why count < quota.
   const rolled = d.held && d.used < d.quota
     ? " His count has already rolled over — a new day hands his ALLOWANCE back, never his wait, so the number reads fresh while the quiet stretch keeps running."
     : "";
@@ -209,8 +204,8 @@ function dailyChip(d: NonNullable<AiStatus["cadence"]["daily"]>): Chip | null {
     text: `📅 ${d.used}/${d.quota} replies${where}` + (free ? ` → ${free}` : ""),
     tone: d.held ? "text-amber-400" : "text-fg-dim",
     title:
-      `${d.used} of ${d.quota} replies used in the current day, which opens on the ` +
-      `account's own reply and closes after 12h of its silence.${rolled}${dry}${wait}${step}${why} ` +
+      `${d.used} of ${d.quota} replies used in the current window, which opens on the ` +
+      `account's own reply and resets 15h later.${rolled}${dry}${wait}${step}${why} ` +
       `A purchase reopens his day on the spot — the count restarts from the moment ` +
       `he pays. A content ask only lifts the CEILING to the buying-signal floor, ` +
       `which does not always clear a spend lift.${shadow}`,

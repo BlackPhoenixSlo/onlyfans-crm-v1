@@ -308,15 +308,9 @@ def daily_quotas(spend_by_window: dict[int, dict[int, int]],
 
 # ── The daily ceiling ───────────────────────────────────────────────────────────
 
-# How long a quota day lasts once it has opened. Never a CALENDAR day: a midnight
-# rollover would hand every throttled fan a fresh ration at the same instant and make
-# the whole roster lurch. It opens on one of her replies instead — see `quota_used`.
-QUOTA_WINDOW = timedelta(hours=24)
-
-# …and it also closes early on this much of her silence. Twelve hours is "she went to
-# bed and got on with her day": past it, the sitting that spent the ration is plainly
-# over, and holding its count against him is holding yesterday against him.
-QUOTA_IDLE_RESET = timedelta(hours=12)
+# How long a quota window lasts once opened on her first reply — 15h, staggered per
+# fan (no midnight rollover stampede) and with no idle-silence requirement.
+QUOTA_WINDOW = timedelta(hours=15)
 
 # ±25% on every backoff rung. Enough that no two fans come back on the same schedule
 # and no fan comes back on the same one twice; small enough that a 4h rung stays a
@@ -377,49 +371,19 @@ class _Quota(NamedTuple):
                                 # defaults rather than reporting half an answer.
 
 
-def quota_used(times, now: datetime, *, window: timedelta = QUOTA_WINDOW,
-               idle: timedelta = QUOTA_IDLE_RESET) -> int:
-    """How many replies of hers the CURRENT quota day has spent — the `used` half of
-    the daily ceiling, folded over the reply times `_gather` already collected.
+def quota_used(times, now: datetime, *, window: timedelta = QUOTA_WINDOW) -> int:
+    """How many replies of hers the current quota window has spent.
 
-    The day TUMBLES. It opens on a reply of hers and is over only once BOTH of its
-    rules are satisfied — `idle` since her last reply AND `window` since her first.
-    Widest wins, the same fold `ppv_send._cap_release` makes across its day/week/month
-    caps: two rules, take the one that asks for more. Whichever of the two is still
-    outstanding keeps the day open, and until it closes the count stands.
-
-    Requiring BOTH is what makes it a ration rather than a nap. On `idle` alone, a
-    long night would hand back a fresh cap every morning and the ceiling would be a
-    12-hour one wearing a day's name; on `window` alone, a day that opened at breakfast
-    would reset at breakfast whether or not she was mid-conversation.
-
-    What it must NOT be is either sliding window. Slid against `now` the count DECAYS —
-    the replies that tripped the quota age out one by one, the fan reads as under quota
-    again, and a 72h rung would expire in 24h. Slid against HER LAST REPLY (which is
-    what this was until 2026-07-31) it never decays but it never MOVES either, because
-    the anchor is a reply she is not allowed to send: the count freezes and only serving
-    the whole rung ever clears it. That is the ratchet this replaces — live, fans sat at
-    `used=106` against a quota of 10, dripping one reply per rung for days, and a man who
-    had paid $503 in eleven days went 64 hours dark with eight of his messages unanswered.
-
-    Note this decides the RATION ONLY, never the silence: a fan part-way through a
-    backoff rung keeps serving it even after his day has turned over. `_quota_gate`
-    owns that, and reads this function twice to keep the two questions apart.
-
-    Pure, so the bot and the drawer share one number instead of two implementations of
-    it; the empty history and the closed day are the same answer, 0. WHICH replies go
-    in is the caller's call: `_quota_gate` passes only her replies since his newest
-    money event, because a purchase reopens the day (§2.5)."""
-    def closed(at: datetime, opened: datetime, last: datetime) -> bool:
-        """Is a day that opened at `opened` and last spoke at `last` over, as of `at`?"""
-        return at - opened >= window and at - last >= idle
-
+    Tumbles strictly on elapsed time from when the window opened (`at - opened >= window`,
+    15h default) with no idle-silence requirement, so an active buyer on a short backoff
+    never gets trapped over cap by replying every 4h. Backoff holds stay separate:
+    `_quota_gate` reads this at `now` (`used`) and at her last reply (`spent`)."""
     start, n = None, 0
-    for i, t in enumerate(times):
-        if start is None or closed(t, start, times[i - 1]):
-            start, n = t, 0              # the next reply landed past both rules
+    for t in times:
+        if start is None or t - start >= window:
+            start, n = t, 0
         n += 1
-    return 0 if start is None or closed(now, start, times[-1]) else n
+    return 0 if start is None or now - start >= window else n
 
 
 def quota_recent_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:

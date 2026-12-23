@@ -142,12 +142,13 @@ describe("AiStatusStrip — daily quota chip", () => {
     // carried "A purchase or a content ask lifts this immediately" — the sentence
     // removed from `fan_status_copy.daily_quota_badge` for being false. A content ask
     // lifts the ceiling only to the buying-signal floor, which a spend lift usually
-    // already clears, so a held fan was being shown a promise the gate would not keep.
-    // The two surfaces now say the same thing.
+    // already clears, so the incident fan (31/25, held) was reading the claim his own
+    // screenshot disproved. The two surfaces now say the same thing.
     render(draw(HELD));
     const el = await chip();
     const title = el?.getAttribute("title") ?? "";
     expect(title).not.toContain("A purchase or a content ask lifts this immediately");
+    expect(title).toContain("resets 15h later");
     expect(title).toContain("reopens his day");
     expect(title).toContain("count restarts");
     // …and it says what a content ask really buys, rather than promising a lift.

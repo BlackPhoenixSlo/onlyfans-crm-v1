@@ -99,7 +99,7 @@ from ._leash import (  # noqa: F401 — re-exported for fans.py / tests
     HOT_TIERS, QUOTA_BACKOFF_SERVED, QUOTA_HELD, QUOTA_NO_LADDER, QUOTA_OFF,
     QUOTA_POST_PURCHASE,
     QUOTA_RUNWAY, QUOTA_SIGNAL_LIFT, QUOTA_SPEND_LIFT, QUOTA_UNDER, QUOTA_UNLIMITED,
-    QUOTA_IDLE_RESET, QUOTA_WINDOW, SPEND_QUOTA_UNLIMITED, TIER_BASELINE,
+    QUOTA_WINDOW, SPEND_QUOTA_UNLIMITED, TIER_BASELINE,
     TIER_BUYING_SIGNAL, TIER_NO_SIGNAL, TIER_PIC_SENT, TIER_POST_PURCHASE,
     _cadence_gate, _last_money_at, _paid_spend_by_window, _Quota, _quota_gate,
     _TIP_KINDS, _write_quota_audit, daily_quotas, quota_used, read_leash,
@@ -2424,27 +2424,9 @@ async def _gather(account_id: str,
                 c.session_out_n = n
 
         if day_window is not None:
-            # THE DAY — her replies in the current quota day, which TUMBLES: it opens
-            # on a reply of hers and is over only once BOTH `day_window` has run and
-            # she has been quiet for QUOTA_IDLE_RESET. Why not either sliding window
-            # (both are the obvious answer and both are wrong) is argued in
-            # `quota_used`, which owns the rule so the bot and the drawer cannot each
-            # keep their own.
-            #
-            # Asked TWICE, at two instants, because the ceiling asks two things: what
-            # today's ration has left (`now`), and what she had spent when she stopped
-            # talking (`times[-1]`) — the count that put her on a backoff rung. The
-            # second cannot move while she is silent, so a day turning over mid-rung
-            # hands back her allowance without cutting her wait short.
-            #
-            # Both are the UNCUT day, and that is the whole of what this pass owes
-            # anyone: a purchase REOPENS the quota day on top of it (§2.5), but that
-            # cut belongs to `_quota_gate`, which is the only place holding
-            # `money_at`. Deriving "his newest money event" here as well would put two
-            # formulas for one fact in two modules — the drift `_leash` was extracted
-            # to end — so the gate is handed `her_times` and re-windows it itself.
-            # These two therefore describe the day, and the GATE's `used` / `spent`
-            # are what actually ration her.
+            # Tumbling quota window: opens on her first reply and resets `day_window`
+            # later (no idle-silence requirement). Asked twice (`now` vs `times[-1]`)
+            # so a rollover restores allowance without cutting an active backoff short.
             c.day_out_n = quota_used(times, now, window=day_window)
             c.day_out_n_at_stop = (quota_used(times, times[-1], window=day_window)
                                    if times else 0)
