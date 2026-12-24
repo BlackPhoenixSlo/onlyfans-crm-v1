@@ -6892,6 +6892,42 @@ async def _bot_dare_mark(account_id: str, fan_id: int) -> None:
                         {"at": datetime.utcnow().isoformat()})
 
 
+_MSG_REACTION_KEY = "_msg_reaction"
+_REACTION_MAX_AGE = timedelta(hours=48)
+_REACTION_LABELS: dict[str, str] = {
+    "like": "[he liked your last message ❤️]",
+    "heart_eyes": "[he reacted 😍 to your last message]",
+    "thumb_up": "[he reacted 👍 to your last message]",
+    "tongue": "[he reacted 😛 to your last message]",
+    "wow": "[he reacted 😮 to your last message]",
+}
+
+
+def _pending_reaction(f: Fan | None, c: _Cand,
+                      now: datetime) -> tuple[datetime, str] | None:
+    st = fan_state(f, _MSG_REACTION_KEY)
+    msg_id = st.get("msg_id")
+    raw_at = st.get("at")
+    reactions = st.get("reactions")
+    if not msg_id or not raw_at or not isinstance(reactions, list) or not reactions:
+        return None
+    try:
+        react_at = datetime.fromisoformat(str(raw_at))
+        after_out_id = int(st.get("after_out_id") or msg_id)
+    except (TypeError, ValueError):
+        return None
+    if now - react_at > _REACTION_MAX_AGE:
+        return None
+    if any(d == "out" and mid > after_out_id for (d, _), mid in zip(c.messages, c.msg_ids)):
+        return None
+    if c.last_out_at is not None and c.last_out_at >= react_at:
+        return None
+    if c.last_in_at is not None and c.last_in_at >= react_at:
+        return None
+    label = _REACTION_LABELS.get(str(reactions[0]).strip().lower())
+    return (react_at, label) if label else None
+
+
 def _in_active_sale(fid: int, *, open_by_fan: dict, recent_payers: set[int],
                     ladders: "dict[int, LadderState]") -> bool:
     """Is this fan mid-sale — an open pending offer, a just-paid hot moment, or an
@@ -7112,13 +7148,25 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
         # and every intent detector downstream would parse that instead of the
         # words he was talked over on. A fan a human or another automation
         # answered in the meantime is not admitted (`TurnHandoff.admit`).
+        f = fans.get(fan_id)
         his_words = c.turn.admit(fan_id, turn_handoff_ids)
         if his_words is not None:
             c.last_dir, c.last_body = "in", his_words
             sel["turn_handoffs"] += 1
         elif c.last_dir != "in":
-            sel["skipped_not_turn"] += 1
-            continue
+            rx = _pending_reaction(f, c, now)
+            if rx is not None:
+                react_at, react_line = rx
+                c.last_dir = "in"
+                c.last_in_at = react_at
+                c.last_body = react_line
+                c.last_in_text = ""
+                c.add_message("in", react_line, 0, react_at)
+                c.answered_after_in.clear()
+                sel["reaction_turns"] += 1
+            else:
+                sel["skipped_not_turn"] += 1
+                continue
         # THE LAST LOOK, ASKED HERE WHERE IT COSTS NOTHING. `_thread_moved_on`
         # asks this again at the wire and is still the authority — it sees rows
         # that land while we draft, which this snapshot cannot. What it must not
@@ -7138,7 +7186,6 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
                for kind, named in c.answered_after_in):
             sel["skipped_answered_elsewhere"] += 1
             continue
-        f = fans.get(fan_id)
         if f is not None and f.automation_paused_until and f.automation_paused_until > now:
             sel["skipped_listed"] += 1
             continue
@@ -10523,6 +10570,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # expensive.
         "skipped_answered_elsewhere": sel["skipped_answered_elsewhere"],
         "turn_handoffs": sel["turn_handoffs"],  # …admitted anyway: a welcome bubble ate his reply
+        "reaction_turns": sel["reaction_turns"],  # fan reacted positively to our last outbound
         "skipped_spam": sel["skipped_spam"],  # promo-spam: creator_we_follow + $0 + no exchange + blasted
         "skipped_muted_creator": sel["skipped_muted_creator"],  # muted creator we follow — HARD skip (durable)
         "skipped_whale": sel["skipped_whale"],  # at/over the spend gate → human territory

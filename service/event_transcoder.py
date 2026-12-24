@@ -33,18 +33,24 @@ import json
 import logging
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
 from db.models import Chat, Fan, Message, Transaction, is_paid_ratchet
 from of_shapes import giphy_dm_id, has_video   # shared OF payload-shape readers
 from automations._common import source_self_heal_set
+from automations.fan_state import fan_state, set_fan_state
 import relay_cache
 from jsonsafe import dump_capped
+
+MSG_REACTION_KEY = "_msg_reaction"
+_POSITIVE_REACTIONS = frozenset({"like", "thumb_up", "heart_eyes", "tongue", "wow"})
+_REACTION_MAX_AGE = timedelta(hours=48)
+_REACTION_BURST_GRACE = timedelta(minutes=2)
 
 # Outbound-echo cache-bust debounce (per account). A mass blast echoes one
 # outbound chat_message per recipient; busting list_chats/roster_count on each
@@ -142,6 +148,8 @@ async def transcode(event: dict) -> None:
     try:
         if event_type == "api2_chat_message" and isinstance(payload, dict):
             await _transcode_chat_message(account_id, payload)
+        elif event_type == "chat_message_reaction" and isinstance(payload, dict):
+            await _transcode_message_reaction(account_id, payload)
         elif event_type in ("paidMessage", "messageUnlock", "purchase") and isinstance(payload, dict):
             # PPV-unlock path. Shape not yet observed in production — we
             # log + record a best-effort transaction so the first one in
@@ -614,6 +622,101 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
             )
         except Exception:
             log.debug("image dispatch hook failed", exc_info=True)
+
+
+async def _transcode_message_reaction(account_id: str | None, payload: dict) -> None:
+    if account_id is None:
+        return
+    try:
+        msg_id = int(payload.get("id"))
+    except (TypeError, ValueError):
+        return
+    raw_reacted = payload.get("reacted")
+    if not isinstance(raw_reacted, list):
+        return
+    pos = [
+        str(r).strip().lower()
+        for r in raw_reacted
+        if str(r).strip().lower() in _POSITIVE_REACTIONS
+    ]
+    if not pos:
+        return
+
+    aid_s = str(account_id)
+    now = datetime.utcnow()
+    async with get_session() as s:
+        msg = (await s.execute(
+            select(Message).where(
+                Message.account_id == aid_s,
+                Message.message_id == msg_id,
+                Message.direction == "out",
+                Message.is_unsent.is_(False),
+            )
+        )).scalar_one_or_none()
+        if msg is None:
+            return
+        fan_id = int(msg.fan_id)
+        if msg.created_at is not None:
+            if now - msg.created_at > _REACTION_MAX_AGE:
+                return
+            newer_in = (await s.execute(
+                select(Message.message_id).where(
+                    Message.account_id == aid_s,
+                    Message.fan_id == fan_id,
+                    Message.direction == "in",
+                    Message.is_unsent.is_(False),
+                    Message.created_at > msg.created_at,
+                ).limit(1)
+            )).first()
+            if newer_in is not None:
+                return
+            newer_out = (await s.execute(
+                select(Message.message_id).where(
+                    Message.account_id == aid_s,
+                    Message.fan_id == fan_id,
+                    Message.direction == "out",
+                    Message.is_unsent.is_(False),
+                    Message.mass_run_id.is_(None),
+                    Message.created_at > msg.created_at + _REACTION_BURST_GRACE,
+                ).limit(1)
+            )).first()
+            if newer_out is not None:
+                return
+
+        fan = (await s.execute(
+            select(Fan).where(Fan.account_id == aid_s, Fan.fan_id == fan_id)
+        )).scalar_one_or_none()
+        if fan is None or fan_state(fan, MSG_REACTION_KEY).get("msg_id") == msg_id:
+            return
+
+        max_out_id, max_out_at = (await s.execute(
+            select(func.max(Message.message_id), func.max(Message.created_at)).where(
+                Message.account_id == aid_s,
+                Message.fan_id == fan_id,
+                Message.direction == "out",
+                Message.is_unsent.is_(False),
+            )
+        )).one()
+
+    anchor_out_at = max_out_at or msg.created_at
+    # Clamp past OF's server timestamp so clock skew cannot make the reacted-to
+    # outbound look newer than the reaction in _thread_moved_on.
+    react_at = max(now, anchor_out_at + timedelta(seconds=1)) if anchor_out_at else now
+    await set_fan_state(aid_s, fan_id, MSG_REACTION_KEY, {
+        "msg_id": msg_id,
+        "after_out_id": max(msg_id, int(max_out_id or 0)),
+        "reactions": pos,
+        "at": react_at.isoformat(),
+    })
+    log.info(
+        "chat_message_reaction recorded: account=%s fan=%s msg=%s reactions=%s",
+        aid_s, fan_id, msg_id, pos,
+    )
+    try:
+        from webhook_dispatch import on_inbound_message
+        asyncio.create_task(on_inbound_message(aid_s, fan_id, msg_id))
+    except Exception:
+        log.debug("reaction webhook_dispatch hook failed", exc_info=True)
 
 
 async def _transcode_ppv_unlock(
