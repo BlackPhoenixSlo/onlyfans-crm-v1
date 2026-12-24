@@ -592,6 +592,16 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         cfg = await _load_config(account_id)
         if cfg is None:
             return
+        # Real-time model auto-mute: before dispatching an AI reply to an unchecked
+        # $0 sender, verify whether they are a peer creator/model (profile info +
+        # page images + messages via Jev) and mute them on OF + skip_list if so.
+        try:
+            import creator_mute
+            if await creator_mute.maybe_auto_mute_on_inbound(account_id, fan_id):
+                log.info("w7_skip_automuted_model account=%s fan=%s", account_id, fan_id)
+                return
+        except Exception:
+            log.debug("w7_automute_check_failed account=%s fan=%s", account_id, fan_id, exc_info=True)
         kind = await _classify_kind(account_id, fan_id)
         if kind is None:
             # Terminal stage (skip-listed, or a whale over the gate): no automation

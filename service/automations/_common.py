@@ -522,14 +522,16 @@ async def load_promo_spam_ids(account_id) -> set[int]:
 
 
 def should_skip_muted_creator(fan) -> bool:
-    """True when this Fan row is a creator we follow whose chat we've muted — i.e.
-    mutual-promo spam no automation should ever touch. Belt-and-suspenders to the
-    durable skip_list row: it catches the fan at candidate time even in the window
-    BEFORE the scrape has written the row (or if the row was cleared by hand)."""
+    """True when this Fan row is a muted creator/model — either OF's
+    creator_we_follow OR confirmed by creator_mute (creator_check_status == 'model')
+    — whose chat is muted. Belt-and-suspenders to skip_list('muted_creator')."""
     return bool(
         fan is not None
         and getattr(fan, "is_muted", False)
-        and (getattr(fan, "source", "") or "") == "creator_we_follow"
+        and (
+            (getattr(fan, "source", "") or "") == "creator_we_follow"
+            or (getattr(fan, "creator_check_status", None) or "") == "model"
+        )
     )
 
 

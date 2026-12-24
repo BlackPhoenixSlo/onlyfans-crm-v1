@@ -273,7 +273,7 @@ Fastt.ready(async function(){
         taEl.value = ''; attach = {}; gifId = null; renderAtt();
         Fastt.saved('Sent ✓');
       }catch(e){ Fastt.oops(e); }
-      finally{ sending = false; taEl.disabled = false; refreshSend(); taEl.focus(); }
+      finally{ sending = false; taEl.disabled = false; refreshSend(); if(!(Fastt.isPhone && Fastt.isPhone())) taEl.focus(); }
     }
 
     return el;
@@ -537,7 +537,7 @@ Fastt.ready(async function(){
   function insertAtCursor(ta, ch){
     var s = ta.selectionStart, e = ta.selectionEnd, v = ta.value;
     ta.value = v.slice(0, s) + ch + v.slice(e);
-    ta.selectionStart = ta.selectionEnd = s + ch.length; ta.focus();
+    if(!(Fastt.isPhone && Fastt.isPhone())){ ta.selectionStart = ta.selectionEnd = s + ch.length; ta.focus(); }
   }
   function openEmoji(anchor, onPick){
     Array.prototype.forEach.call(document.querySelectorAll('.emoji-pop'), function(p){ p.remove(); });

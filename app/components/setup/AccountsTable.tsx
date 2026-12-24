@@ -18,6 +18,7 @@ import { useState } from "react";
 import { relay, type AccountMeta } from "@/lib/relay";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { describeDeadSession, fmtRelTime } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 import RemoteChallengePopup, { type RemoteJobStatus } from "@/components/setup/RemoteChallengePopup";
 
 interface AccountsResp {
@@ -261,7 +262,7 @@ function Row({
                 if (e.key === "Enter") commitRename();
                 if (e.key === "Escape") { setEditing(false); setDraft(account.nickname || account.id); }
               }}
-              autoFocus
+              autoFocus={!isPhoneViewport()}
               className="w-44 py-1 text-sm"
             />
           ) : (

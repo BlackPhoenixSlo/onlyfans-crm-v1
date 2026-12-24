@@ -16,6 +16,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { relay, type OFMessage } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
 import { stripHtmlPreview } from "@/lib/htmlPreview";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 export interface ChatSearchProps {
   accountId: string;
@@ -58,7 +59,7 @@ export function ChatSearch(props: ChatSearchProps) {
   }, [q]);
 
   useEffect(() => {
-    inputRef.current?.focus();
+    if (!isPhoneViewport()) inputRef.current?.focus();
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
     }

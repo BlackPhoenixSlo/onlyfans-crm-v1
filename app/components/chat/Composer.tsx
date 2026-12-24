@@ -24,6 +24,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { Button } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 import { type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import { type FanId } from "@/lib/fanId";
@@ -340,7 +341,9 @@ export function Composer({
     if (picked?.scriptId && typeof picked.scriptStep === "number") {
       setScriptCursor({ scriptId: picked.scriptId, step: picked.scriptStep });
     }
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    if (!isPhoneViewport()) {
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    }
   }
 
   // Close the quick-send dropdown on outside click — same pattern as the
@@ -356,12 +359,10 @@ export function Composer({
     return () => window.removeEventListener("pointerdown", onDown);
   }, [quickMenuOpen]);
 
-  // Autofocus the textarea on mount. The Composer remounts whenever the
-  // user picks a different chat (ChatSurface passes a `key` upstream),
-  // so this gives them a typing cursor the same frame the chat opens —
-  // no extra click needed.
+  // Autofocus the textarea on mount on desktop only. On phones/touch devices,
+  // opening a chat must not pop open the virtual keyboard uninvited.
   useEffect(() => {
-    textareaRef.current?.focus();
+    if (!isPhoneViewport()) textareaRef.current?.focus();
   }, []);
 
   // No auto-seed: 0 previews is a legitimate choice on PPV (sends
@@ -474,7 +475,9 @@ export function Composer({
     } else {
       setPickedGifs([]);
     }
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    if (!isPhoneViewport()) {
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    }
   }
 
   // Publish the imperative API to the parent's ref while we're mounted.

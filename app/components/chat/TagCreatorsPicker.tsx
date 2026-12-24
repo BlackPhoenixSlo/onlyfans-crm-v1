@@ -17,6 +17,7 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 
 import { cn } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 import { relay, type TaggedFriendUser, type TaggedFriendUsersResp } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 
@@ -121,7 +122,7 @@ export function TagCreatorsPicker({
   }, [open]);
 
   useEffect(() => {
-    if (open) setTimeout(() => inputRef.current?.focus(), 0);
+    if (open && !isPhoneViewport()) setTimeout(() => inputRef.current?.focus(), 0);
   }, [open]);
 
   const q = useQuery<TaggedFriendUsersResp>({

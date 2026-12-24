@@ -29,6 +29,7 @@ import { TemplatePicker, templateMediaToVault, type PickedTemplate } from "@/com
 import { TagCreatorsPicker, TaggedCreatorChips, type TaggedCreatorChoice } from "@/components/chat/TagCreatorsPicker";
 import { ListColumn, SYSTEM_AUDIENCES, SysChip, useFanLists } from "@/components/audience/fanLists";
 import { localDatetimeToIso, recordSchedule } from "@/lib/scheduleHistory";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 import { sanitizePriceInput } from "@/components/chat/Composer";
 
@@ -588,7 +589,7 @@ export function MassMessageComposer({
       const url = t.gifUrl ?? "";
       setPickedGifs([{ id: t.gifId, thumbUrl: url, fullUrl: url, title: t.title }]);
     }
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    if (!isPhoneViewport()) setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
   if (!open) return null;

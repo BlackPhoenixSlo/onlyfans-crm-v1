@@ -26,6 +26,7 @@ import { describeLoadError, relay, type OFChatItem, type OFMessage, type OFUserM
 import { proxyImage } from "@/lib/mediaUrl";
 import { type FanId } from "@/lib/fanId";
 import { cn, decodeHtmlEntities, fmtRelTime } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 const MESSAGE_DISPLAY_CAP = 20;
 
@@ -195,7 +196,7 @@ export function GroupPane({
     } finally {
       setSending(false);
       // Re-focus so the user can keep typing without grabbing the mouse.
-      taRef.current?.focus();
+      if (!isPhoneViewport()) taRef.current?.focus();
     }
   };
 

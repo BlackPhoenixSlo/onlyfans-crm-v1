@@ -16,6 +16,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { cn } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 export const QUICK_EMOJIS = ["❤️", "😍", "🔥", "👍", "😂", "💀", "✨", "🎉"] as const;
 
@@ -796,8 +797,10 @@ export function insertAtCursor(
   const next = current.slice(0, start) + inserted + current.slice(end);
   setValue(next);
   setTimeout(() => {
-    textarea.focus();
-    textarea.selectionStart = textarea.selectionEnd = start + inserted.length;
+    if (!isPhoneViewport()) {
+      textarea.focus();
+      textarea.selectionStart = textarea.selectionEnd = start + inserted.length;
+    }
   }, 0);
 }
 
@@ -926,7 +929,9 @@ export function EmojiPickerButton({
     if (!open) return;
     setRecents(loadRecents());
     setSearch("");
-    setTimeout(() => searchInputRef.current?.focus(), 50);
+    if (!isPhoneViewport()) {
+      setTimeout(() => searchInputRef.current?.focus(), 50);
+    }
     const refresh = () => setRecents(loadRecents());
     window.addEventListener(RECENTS_EVENT, refresh);
     window.addEventListener("storage", refresh);

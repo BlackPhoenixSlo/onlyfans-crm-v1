@@ -6306,13 +6306,91 @@ async def of_mark_chat_unread(chat_id: int):
     return result
 
 @app.post("/api/of/v2/chats/{chat_id}/mute")
-def of_mute_chat(chat_id: int):
-    """Mute notifications for a chat."""
-    return _proxy(lambda: _get_client().mute_chat(chat_id))
+async def of_mute_chat(chat_id: int, request: Request):
+    """Mute notifications for a chat and immediately mirror mute state locally."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    client = _get_client(request)
+    res = await asyncio.to_thread(_proxy, lambda: client.mute_chat(chat_id))
+    try:
+        await creator_mute.record_manual_mute_state(aid, chat_id, muted=True)
+    except Exception:
+        log.warning("record_manual_mute_state(mute) failed account=%s chat=%s", aid, chat_id, exc_info=True)
+    return res
 
 @app.delete("/api/of/v2/chats/{chat_id}/mute")
-def of_unmute_chat(chat_id: int):
-    return _proxy(lambda: _get_client().unmute_chat(chat_id))
+async def of_unmute_chat(chat_id: int, request: Request):
+    """Unmute notifications for a chat, clear auto muted_creator skip, and stamp operator override."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    client = _get_client(request)
+    res = await asyncio.to_thread(_proxy, lambda: client.unmute_chat(chat_id))
+    try:
+        await creator_mute.record_manual_mute_state(aid, chat_id, muted=False)
+    except Exception:
+        log.warning("record_manual_mute_state(unmute) failed account=%s chat=%s", aid, chat_id, exc_info=True)
+    return res
+
+
+class AutoMuteStartBody(BaseModel):
+    limit: int | None = None
+    dry_run: bool = False
+    force_recheck: bool = False
+
+
+@app.post("/api/of/v2/auto-mute-creators/start")
+async def of_auto_mute_creators_start(request: Request, body: AutoMuteStartBody | None = None) -> dict:
+    """Start (or reconnect to) a live auto-mute-creators scan for this account.
+    Defaults to capping at the most recent 1000 subscribers if `limit` is omitted."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    client = _get_client(request)
+    req = body or AutoMuteStartBody()
+    job = creator_mute.start_scan_job(
+        aid,
+        client,
+        limit=req.limit,
+        dry_run=req.dry_run,
+        force_recheck=req.force_recheck,
+    )
+    return job.snapshot(since=0)
+
+
+@app.get("/api/of/v2/auto-mute-creators/active")
+async def of_auto_mute_creators_active(request: Request, since: int = Query(0, ge=0)) -> dict:
+    """Return the latest running or recently-finished auto-mute scan for this account."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    job = creator_mute.get_latest_job_for_account(aid)
+    if job is None:
+        return {"job": None}
+    return {"job": job.snapshot(since=since)}
+
+
+@app.get("/api/of/v2/auto-mute-creators/status/{job_id}")
+async def of_auto_mute_creators_status(
+    job_id: str,
+    request: Request,
+    since: int = Query(0, ge=0),
+) -> dict:
+    """Poll live counters + incremental lookup rows (seq > since) for a scan job."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    job = creator_mute.get_job(job_id, account_id=aid)
+    if job is None:
+        raise HTTPException(status_code=404, detail="auto-mute job not found")
+    return job.snapshot(since=since)
+
+
+@app.post("/api/of/v2/auto-mute-creators/cancel/{job_id}")
+async def of_auto_mute_creators_cancel(job_id: str, request: Request) -> dict:
+    """Cancel an in-flight auto-mute-creators scan."""
+    import creator_mute
+    aid = _resolve_account_id(request)
+    job = creator_mute.cancel_job(job_id, account_id=aid)
+    if job is None:
+        raise HTTPException(status_code=404, detail="auto-mute job not found")
+    return job.snapshot(since=job._seq)
 
 @app.post("/api/of/v2/chats/{chat_id}/hide")
 def of_hide_chat(chat_id: int):

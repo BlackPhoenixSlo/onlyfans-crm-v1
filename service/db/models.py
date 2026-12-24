@@ -429,9 +429,14 @@ class Fan(Base):
     follow_examined_at: Mapped[datetime | None] = mapped_column(DateTime)
     # OF chat-level "Mute notifications" (isMutedNotifications on the /chats item —
     # the creator silenced this chat). Persisted from the scrape; when a muted fan
-    # is also a creator we follow (subscribedBy) the automations skip-list them so
-    # nobody wastes an LLM call on mutual-promo spam. See _common.should_skip_muted_creator.
+    # is also a creator we follow (subscribedBy) or confirmed as a model by
+    # creator_mute, automations skip-list them. See _common.should_skip_muted_creator.
     is_muted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("0"), default=False)
+    # Creator/model classification from creator_mute (nullable additive columns —
+    # init_db self-heals via ALTER TABLE). Values: 'model' | 'fan' | 'payer' | 'unmuted_override'.
+    creator_check_status: Mapped[str | None] = mapped_column(String)
+    creator_check_at: Mapped[datetime | None] = mapped_column(DateTime)
+    creator_check_json: Mapped[str | None] = mapped_column(Text)
     joined_date: Mapped[str | None] = mapped_column(String)
 
     # ── DEAD COLUMNS: the retired deep_convo drill's state machine ───

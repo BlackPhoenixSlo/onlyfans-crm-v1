@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 import {
   gifSearch, gifTrending,
   type GiphyItem, type GiphyResponse,
@@ -71,8 +72,11 @@ export function GifPickerStrip({
   }, [search]);
 
   useEffect(() => {
-    setTimeout(() => searchInputRef.current?.focus(), 50);
-    return () => abortRef.current?.abort();
+    const t = isPhoneViewport() ? null : setTimeout(() => searchInputRef.current?.focus(), 50);
+    return () => {
+      if (t) clearTimeout(t);
+      abortRef.current?.abort();
+    };
   }, []);
 
   // Fetch on mount + whenever the (debounced) query changes. AbortController

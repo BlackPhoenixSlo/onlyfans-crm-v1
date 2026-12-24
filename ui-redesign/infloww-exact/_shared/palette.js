@@ -166,7 +166,7 @@
     listEl = back.querySelector(".ft-cmdk-list");
     inputEl = back.querySelector("input");
     sel = 0; render("");
-    inputEl.focus();
+    if (!(window.Fastt && window.Fastt.isPhone && window.Fastt.isPhone())) inputEl.focus();
     inputEl.addEventListener("input", () => { sel = 0; render(inputEl.value); });
     back.addEventListener("click", (e) => {
       if (e.target === back) return close();

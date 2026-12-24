@@ -28,6 +28,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 import { useAccountConfig } from "@/hooks/useAccountConfig";
 import type { FanRecord, PersonaClaim, ResolvedClaim } from "@/lib/relay";
@@ -210,7 +211,7 @@ function ClaimRow({
       <li>
         <span className="block text-[10px] uppercase tracking-wide text-fg-dim">{row.label}</span>
         <input
-          autoFocus
+          autoFocus={!isPhoneViewport()}
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}

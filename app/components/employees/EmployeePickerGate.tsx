@@ -28,6 +28,7 @@
 
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 import { useEmployee } from "@/contexts/EmployeeContext";
 import { useUser } from "@/contexts/UserContext";
@@ -278,7 +279,7 @@ function CreateFirstEmployee({ onCreated, compact }: { onCreated: () => void; co
       )}
       <div className="flex items-center gap-2">
         <input
-          autoFocus={!compact}
+          autoFocus={!compact && !isPhoneViewport()}
           type="text"
           placeholder="Name (e.g. Tim)"
           value={name}

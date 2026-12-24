@@ -19,6 +19,7 @@ import { createPortal } from "react-dom";
 import { useSavedReplies } from "@/hooks/useSavedReplies";
 import { useTemplates } from "@/hooks/useTemplates";
 import { cn } from "@/lib/utils";
+import { isPhoneViewport } from "@/lib/isPhone";
 import type { OFMessageTemplate, SavedReply, VaultMedia } from "@/lib/relay";
 
 /** Unified shape so Composer doesn't care where the row came from. */
@@ -140,6 +141,7 @@ export function TemplatePicker({ accountId, onPick, hideImageTemplates }: Templa
       setSearch("");
       return;
     }
+    if (isPhoneViewport()) return;
     const t = setTimeout(() => searchRef.current?.focus(), 30);
     return () => clearTimeout(t);
   }, [open]);

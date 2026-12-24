@@ -383,7 +383,7 @@
       };
       $("#ft-login-go", back).addEventListener("click", go);
       back.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-      $("#ft-user", back).focus();
+      if (!isPhone()) $("#ft-user", back).focus();
     });
   }
 
@@ -1443,10 +1443,17 @@
     document.addEventListener("DOMContentLoaded", () => { boot(); });
   } else { boot(); }
 
+  function isPhone() {
+    return !!(window.matchMedia && (
+      window.matchMedia("(max-width:760px)").matches ||
+      window.matchMedia("(pointer:coarse)").matches
+    ));
+  }
+
   // ── exports ──────────────────────────────────────────────────
   window.Fastt = {
     $, $$, esc, fmtMoney, fmtCents, fmtInt, fmtDate, fmtAgo, parseUtc, debounce,
-    chipText, imgProxy,
+    chipText, imgProxy, isPhone,
     api, get, post, put, patch, del, ApiError,
     account, accountRow, setAccount, accounts: () => state.accounts, hasAccount,
     rule, rulesByKind, upsertRule, ruleStats,

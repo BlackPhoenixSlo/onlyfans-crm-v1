@@ -1104,12 +1104,14 @@ async def _upsert_fan_identity(
     # the live `info` can't classify a creator) — same source the runtime guard
     # reads. Done on THIS session so it commits atomically with the scrape.
     if is_muted is not None:
-        from automations._common import MUTED_CREATOR_REASON
-        source = (await s.execute(
-            select(Fan.source).where(
+        from automations._common import MUTED_CREATOR_REASON, OF_RESTRICTED_REASON
+        row_meta = (await s.execute(
+            select(Fan.source, Fan.creator_check_status).where(
                 Fan.account_id == str(account_id), Fan.fan_id == int(fan_id))
-        )).scalar_one_or_none()
-        if is_muted and (source or "") == "creator_we_follow":
+        )).first()
+        source = row_meta[0] if row_meta else None
+        check_status = row_meta[1] if row_meta else None
+        if is_muted and ((source or "") == "creator_we_follow" or (check_status or "") == "model"):
             await s.execute(
                 sqlite_insert(SkipList)
                 .values(account_id=str(account_id), fan_id=int(fan_id),
@@ -1117,10 +1119,11 @@ async def _upsert_fan_identity(
                 .on_conflict_do_update(
                     index_elements=["account_id", "fan_id"],
                     set_={"reason": MUTED_CREATOR_REASON, "added_at": datetime.utcnow()},
+                    where=(SkipList.reason.is_(None)
+                           | (SkipList.reason != OF_RESTRICTED_REASON)),
                 )
             )
         elif not is_muted:
-            # Un-muted (or no longer a creator): drop ONLY the auto skip we added.
             await s.execute(
                 delete(SkipList).where(
                     SkipList.account_id == str(account_id),

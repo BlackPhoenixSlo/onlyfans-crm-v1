@@ -16,6 +16,7 @@ import { useState } from "react";
 
 import { relay, type ProxyMeta, type AccountMeta } from "@/lib/relay";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 interface BulkResult {
   added: Array<{ label: string; host: string; port: number; scheme: string }>;
@@ -227,7 +228,7 @@ export default function ProxiesTable() {
               placeholder="Label (e.g. hu-4)"
               value={draft.label}
               onChange={(e) => setDraft({ ...draft, label: e.target.value })}
-              autoFocus
+              autoFocus={!isPhoneViewport()}
             />
             <select
               value={draft.scheme}

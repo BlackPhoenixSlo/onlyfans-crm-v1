@@ -25,6 +25,7 @@ import { EmojiPickerButton, EmojiQuickRow, insertAtCursor } from "@/components/c
 import { TemplatePicker, templateMediaToVault, type PickedTemplate } from "@/components/chat/TemplatePicker";
 import { TagCreatorsPicker, TaggedCreatorChips, type TaggedCreatorChoice } from "@/components/chat/TagCreatorsPicker";
 import { localDatetimeToIso, recordSchedule } from "@/lib/scheduleHistory";
+import { isPhoneViewport } from "@/lib/isPhone";
 
 import { sanitizePriceInput } from "@/components/chat/Composer";
 
@@ -246,7 +247,7 @@ export function PostComposer({
         return [...prev, ...additions];
       });
     }
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    if (!isPhoneViewport()) setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
   if (!open) return null;

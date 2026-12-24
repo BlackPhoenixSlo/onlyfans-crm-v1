@@ -140,8 +140,8 @@ Fastt.ready(async function(){
       (footHtml ? '<div class="sheet-f">' + footHtml + '</div>' : '') + '</div>';
     document.body.appendChild(back);
     var close = function(){ back.remove(); };
-    back.addEventListener('click', function(e){ if(e.target === back || e.target.classList.contains('x')) close(); });
     back.close = close;
+    back.addEventListener('click', function(e){ if(e.target === back || e.target.classList.contains('x')) back.close(); });
     back.body = back.querySelector('.sheet-b');
     back.foot = back.querySelector('.sheet-f');
     return back;
@@ -1824,7 +1824,7 @@ Fastt.ready(async function(){
     var v = input.value;
     input.value = (v && !/\s$/.test(v) ? v + ' ' : v) + t;
     input.dispatchEvent(new Event('input'));
-    input.focus();
+    if(!(Fastt.isPhone && Fastt.isPhone())) input.focus();
   }
   input.addEventListener('input', function(){
     sendBtn.classList.toggle('active', !!input.value.trim().length || attachments.length > 0);
@@ -1918,7 +1918,7 @@ Fastt.ready(async function(){
     replyTo = {id: m.id, text: stripHtml(m.text) || (Number(m.price) > 0 ? Fastt.fmtMoney(m.price) + ' PPV' : '(media)')};
     $id('replyStripTxt').textContent = 'Replying to: ' + replyTo.text.slice(0, 90);
     $id('replyStrip').classList.remove('hidden');
-    input.focus();
+    if(!(Fastt.isPhone && Fastt.isPhone())) input.focus();
   }
   function cancelReply(){ replyTo = null; $id('replyStrip').classList.add('hidden'); }
   $id('replyCancel').addEventListener('click', cancelReply);
@@ -2647,7 +2647,7 @@ Fastt.ready(async function(){
       '<input type="text" id="findQ" placeholder="word or phrase…">' +
       '<div class="prow" data-go="1">Search on OnlyFans</div><div id="findOut"></div>');
     var qi = p.querySelector('#findQ');
-    qi.focus();
+    if(!(Fastt.isPhone && Fastt.isPhone())) qi.focus();
     async function go(){
       var q = qi.value.trim(); if(!q) return;
       var out = p.querySelector('#findOut');
@@ -3118,6 +3118,7 @@ Fastt.ready(async function(){
       '<div class="prow' + (onlineOnly ? ' on' : '') + '" data-t="online">Fans online now</div>' +
       '<div class="prow' + (withTips ? ' on' : '') + '" data-t="tips">Chats with unread tips</div>' +
       '<div class="pdiv"></div><div class="phead">Actions</div>' +
+      '<div class="prow" data-t="automute">🔇 Run auto-mute creators</div>' +
       '<div class="prow" data-t="markall">✓ Mark all as read</div>' +
       '<div class="prow" data-t="reload">↻ Reload this inbox</div>',
       function(row){
@@ -3130,11 +3131,292 @@ Fastt.ready(async function(){
           document.querySelector('.btn-online').style.outline = onlineOnly ? '2px solid #fff' : ''; renderRows(); }
         else if(t === 'tips'){ withTips = !withTips;
           (document.getElementById('chipTips') || {classList:{toggle:function(){}}}).classList.toggle('active', withTips); renderRows(); }
+        else if(t === 'automute'){ closePops(); openAutoMuteModal(); return; }
         else if(t === 'markall'){ markAllRead(); }
         else if(t === 'reload'){ reloadList(true); }
         closePops();
       });
   });
+
+  // ── Auto-mute creators popup (Jev profile + page images + messages) ──
+  function openAutoMuteModal(){
+    var defaultAid = String(activeAid || currentAid || (CREATORS[0] && CREATORS[0].id) || '');
+    var acctOpts = CREATORS.map(function(c){
+      return '<option value="' + esc(c.id) + '"' + (String(c.id) === defaultAid ? ' selected' : '') + '>' +
+        esc(c.name) + (c.hasSession ? '' : ' (no session)') + '</option>';
+    }).join('');
+    var body =
+      '<div class="am-ctrl">' +
+        (CREATORS.length > 1
+          ? '<label>Creator <select id="amAcct">' + acctOpts + '</select></label>'
+          : '<label>Creator <b>' + esc(((byAid[defaultAid] || {}).name) || defaultAid) + '</b><input type="hidden" id="amAcct" value="' + esc(defaultAid) + '"></label>') +
+        '<label title="Max recent subscribers to scan. Blank defaults to 1000.">Recent subs cap <input id="amCap" type="number" min="1" max="5000" placeholder="1000" value="1000"></label>' +
+        '<label><input type="checkbox" id="amDry"> Preview only</label>' +
+        '<label><input type="checkbox" id="amForce"> Re-check all</label>' +
+      '</div>' +
+      '<div class="am-prog">' +
+        '<div class="am-prog-top"><span id="amPhase">Ready — uses Jev on profile info, page images &amp; messages (defaults to recent 1000 subs)</span><span id="amPct">0 / 0</span></div>' +
+        '<div class="am-bar"><i id="amBarFill"></i></div>' +
+      '</div>' +
+      '<div class="am-stats" id="amStats"></div>' +
+      '<div class="am-filters" id="amFilters">' +
+        '<button type="button" class="am-fchip on" data-f="all">All</button>' +
+        '<button type="button" class="am-fchip" data-f="models">Models / Muted</button>' +
+        '<button type="button" class="am-fchip" data-f="fans">Fans kept</button>' +
+        '<button type="button" class="am-fchip" data-f="other">Payers / Errors</button>' +
+      '</div>' +
+      '<div class="am-list" id="amList"><div class="am-empty">Click <b>Start scan</b> to inspect recent subscribers and auto-mute models.</div></div>';
+    var foot =
+      '<button type="button" class="btn-sm pri" id="amStart">Start scan</button>' +
+      '<button type="button" class="btn-sm pnk" id="amStop" style="display:none">Stop</button>' +
+      '<button type="button" class="btn-sm" id="amClose" style="margin-left:auto">Close</button>';
+
+    var sh = sheet('🔇 Run auto-mute creators', body, foot);
+    sh.classList.add('am-sheet');
+
+    var acctEl = sh.querySelector('#amAcct');
+    var capEl = sh.querySelector('#amCap');
+    var dryEl = sh.querySelector('#amDry');
+    var forceEl = sh.querySelector('#amForce');
+    var phaseEl = sh.querySelector('#amPhase');
+    var pctEl = sh.querySelector('#amPct');
+    var barEl = sh.querySelector('#amBarFill');
+    var statsEl = sh.querySelector('#amStats');
+    var listEl = sh.querySelector('#amList');
+    var startBtn = sh.querySelector('#amStart');
+    var stopBtn = sh.querySelector('#amStop');
+    var closeBtn = sh.querySelector('#amClose');
+
+    var pollTimer = null;
+    var jobId = null;
+    var jobAid = defaultAid;
+    var lastSeq = 0;
+    var items = [];
+    var filterMode = 'all';
+    var closed = false;
+    var refreshedAfterDone = false;
+
+    function stopPoll(){ if(pollTimer){ clearTimeout(pollTimer); pollTimer = null; } }
+    var origClose = sh.close;
+    sh.close = function(){ closed = true; stopPoll(); origClose(); };
+    closeBtn.addEventListener('click', function(){ sh.close(); });
+
+    function rowMatchesFilter(it){
+      if(filterMode === 'all') return true;
+      if(filterMode === 'models') return it.verdict === 'muted' || it.verdict === 'would_mute' || it.verdict === 'already_muted';
+      if(filterMode === 'fans') return it.verdict === 'fan';
+      return it.verdict === 'payer' || it.verdict === 'override' || it.verdict === 'error';
+    }
+
+    function verdictLabel(v){
+      if(v === 'muted') return 'MUTED';
+      if(v === 'would_mute') return 'WOULD MUTE';
+      if(v === 'already_muted') return 'ALREADY MUTED';
+      if(v === 'fan') return 'FAN';
+      if(v === 'payer') return 'PAYER';
+      if(v === 'override') return 'OVERRIDE';
+      return 'ERROR';
+    }
+
+    function rowHtml(it){
+      var label = it.name || it.username || ('User ' + it.fan_id);
+      var initials = esc(String(label).slice(0,2).toUpperCase());
+      var av = it.avatar
+        ? '<img src="' + esc(imgProxy(it.avatar)) + '" alt="" onerror="this.remove()">'
+        : '';
+      var sig = it.signals || {};
+      var chips = [];
+      if(sig.subscribe_price > 0) chips.push('$' + Number(sig.subscribe_price).toFixed(2) + '/mo');
+      if(sig.posts_count > 0) chips.push(sig.posts_count + ' posts');
+      if(sig.is_verified) chips.push('verified');
+      if(sig.is_performer) chips.push('performer');
+      if(sig.messages_checked > 0) chips.push(sig.messages_checked + ' msg' + (sig.messages_checked === 1 ? '' : 's'));
+      if(Array.isArray(sig.images_checked) && sig.images_checked.length) chips.push('img: ' + sig.images_checked.join(', '));
+      if(sig.spend_usd > 0) chips.push('spent $' + Number(sig.spend_usd).toFixed(2));
+      if(it.method) chips.push(it.method);
+      var undoBtn = (it.verdict === 'muted' && !it._unmuted)
+        ? '<button type="button" class="am-undo" data-unmute="' + esc(it.fan_id) + '">Unmute</button>'
+        : '';
+      var pillClass = it._unmuted ? 'override' : (it.verdict || 'error');
+      var pillTxt = it._unmuted ? 'UNMUTED' : verdictLabel(it.verdict);
+      return '<div class="am-row' + (it.verdict === 'muted' && !it._unmuted ? ' is-muted' : '') + '" data-fid="' + esc(it.fan_id) + '">' +
+        '<div class="am-av">' + initials + av + '</div>' +
+        '<div class="am-main">' +
+          '<div class="am-top">' +
+            '<span class="am-name" data-open="' + esc(it.fan_id) + '">' + esc(label) + '</span>' +
+            (it.username ? '<span class="am-handle">@' + esc(it.username) + '</span>' : '') +
+            undoBtn +
+            '<span class="am-pill ' + esc(pillClass) + '">' + esc(pillTxt) + '</span>' +
+          '</div>' +
+          (chips.length ? '<div class="am-meta">' + chips.map(function(c){ return '<span>' + esc(c) + '</span>'; }).join('') + '</div>' : '') +
+          '<div class="am-why">' + esc(it.reason || '') +
+            (it.jev_error ? ' <span style="color:#e0b15b">(Jev fallback: ' + esc(it.jev_error) + ')</span>' : '') +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function paintList(){
+      var visible = items.filter(rowMatchesFilter);
+      if(!visible.length){
+        listEl.innerHTML = '<div class="am-empty">' +
+          (items.length ? 'No lookups match this filter.' : 'Waiting for lookups…') + '</div>';
+        return;
+      }
+      // Show newest lookups first so live progress stays visible at the top.
+      var html = '';
+      for(var i = visible.length - 1; i >= 0; i--){ html += rowHtml(visible[i]); }
+      listEl.innerHTML = html;
+    }
+
+    function paintSnap(snap){
+      if(!snap) return;
+      var total = snap.total_candidates || 0;
+      var checked = snap.checked || 0;
+      var pct = total > 0 ? Math.min(100, Math.round((checked / total) * 100)) : (snap.status === 'done' ? 100 : 0);
+      barEl.style.width = pct + '%';
+      pctEl.textContent = checked + ' / ' + (total || snap.limit || 1000);
+
+      if(snap.status === 'running'){
+        phaseEl.textContent = snap.phase === 'fetching_subs'
+          ? 'Fetching recent subscribers (cap ' + (snap.limit || 1000) + ')…'
+          : 'Looking up profile info, page images & messages with Jev…';
+        startBtn.disabled = true;
+        stopBtn.style.display = '';
+      }else{
+        if(snap.status === 'done') phaseEl.textContent = 'Finished scan (cap ' + (snap.limit || 1000) + ')';
+        else if(snap.status === 'cancelled') phaseEl.textContent = 'Stopped by user';
+        else phaseEl.textContent = 'Error: ' + (snap.error || 'scan failed');
+        startBtn.disabled = false;
+        stopBtn.style.display = 'none';
+        if(!refreshedAfterDone && snap.muted > 0 && !snap.dry_run){
+          refreshedAfterDone = true;
+          reloadList(true);
+        }
+      }
+
+      statsEl.innerHTML =
+        '<span class="am-stat">Checked<b>' + checked + '</b></span>' +
+        '<span class="am-stat pink">' + (snap.dry_run ? 'Would mute' : 'Models muted') + '<b>' + (snap.dry_run ? (snap.would_mute || 0) : (snap.muted || 0)) + '</b></span>' +
+        '<span class="am-stat">Already muted<b>' + (snap.already_muted || 0) + '</b></span>' +
+        '<span class="am-stat grn">Fans kept<b>' + (snap.kept || 0) + '</b></span>' +
+        '<span class="am-stat blu">Payers safe<b>' + (snap.skipped_payer || 0) + '</b></span>' +
+        '<span class="am-stat">Jev calls<b>' + (snap.jev_calls || 0) + '</b></span>' +
+        (snap.errors ? '<span class="am-stat err">Errors<b>' + snap.errors + '</b></span>' : '');
+
+      if(Array.isArray(snap.items) && snap.items.length){
+        for(var i = 0; i < snap.items.length; i++){ items.push(snap.items[i]); }
+        lastSeq = snap.last_seq || lastSeq;
+        paintList();
+      }
+    }
+
+    async function poll(){
+      if(closed || !document.body.contains(sh) || !jobId) return;
+      try{
+        var snap = await aget('/api/of/v2/auto-mute-creators/status/' + encodeURIComponent(jobId), {since: lastSeq}, jobAid);
+        paintSnap(snap);
+        if(snap && snap.status === 'running' && !closed){
+          pollTimer = setTimeout(poll, 650);
+        }
+      }catch(err){
+        if(!closed) phaseEl.textContent = 'Poll failed: ' + ((err && err.message) || err);
+        startBtn.disabled = false; stopBtn.style.display = 'none';
+      }
+    }
+
+    async function checkActive(){
+      jobAid = String(acctEl.value || defaultAid);
+      stopPoll();
+      jobId = null; lastSeq = 0; items = []; refreshedAfterDone = false;
+      try{
+        var out = await aget('/api/of/v2/auto-mute-creators/active', {since: 0}, jobAid);
+        if(out && out.job){
+          jobId = out.job.job_id;
+          paintSnap(out.job);
+          if(out.job.status === 'running') pollTimer = setTimeout(poll, 650);
+        }else{
+          statsEl.innerHTML = '';
+          barEl.style.width = '0%';
+          pctEl.textContent = '0 / ' + (Number(capEl.value) || 1000);
+          phaseEl.textContent = 'Ready — uses Jev on profile info, page images & messages (defaults to recent 1000 subs)';
+          listEl.innerHTML = '<div class="am-empty">Click <b>Start scan</b> to inspect recent subscribers and auto-mute models.</div>';
+          startBtn.disabled = false; stopBtn.style.display = 'none';
+        }
+      }catch(e){ /* ignore idle probe failure */ }
+    }
+
+    acctEl.addEventListener('change', checkActive);
+
+    sh.querySelector('#amFilters').addEventListener('click', function(e){
+      var b = e.target.closest('.am-fchip'); if(!b) return;
+      filterMode = b.getAttribute('data-f') || 'all';
+      Array.prototype.forEach.call(sh.querySelectorAll('.am-fchip'), function(x){ x.classList.toggle('on', x === b); });
+      paintList();
+    });
+
+    listEl.addEventListener('click', async function(e){
+      var ubtn = e.target.closest('[data-unmute]');
+      if(ubtn){
+        var fid = ubtn.getAttribute('data-unmute');
+        ubtn.disabled = true; ubtn.textContent = '…';
+        try{
+          await adel('/api/of/v2/chats/' + fid + '/mute', jobAid);
+          for(var i = 0; i < items.length; i++){
+            if(String(items[i].fan_id) === String(fid)) items[i]._unmuted = true;
+          }
+          paintList();
+          Fastt.saved('Unmuted (override saved)');
+        }catch(err){ ubtn.disabled = false; ubtn.textContent = 'Unmute'; Fastt.oops(err); }
+        return;
+      }
+      var openEl = e.target.closest('[data-open]');
+      if(openEl){
+        var ofid = openEl.getAttribute('data-open');
+        sh.close();
+        if(ofid) selectFan(String(ofid), jobAid, true);
+      }
+    });
+
+    startBtn.addEventListener('click', async function(){
+      jobAid = String(acctEl.value || defaultAid);
+      if(!jobAid){ Fastt.toast('Select a creator first', 'err'); return; }
+      var rawCap = String(capEl.value || '').trim();
+      var parsedCap = rawCap ? Number(rawCap) : null;
+      if(parsedCap !== null && (!Number.isFinite(parsedCap) || parsedCap <= 0)) parsedCap = null;
+      stopPoll();
+      lastSeq = 0; items = []; refreshedAfterDone = false;
+      listEl.innerHTML = '<div class="am-empty">Starting scan…</div>';
+      startBtn.disabled = true;
+      try{
+        var snap = await apost('/api/of/v2/auto-mute-creators/start', {
+          limit: parsedCap,
+          dry_run: !!dryEl.checked,
+          force_recheck: !!forceEl.checked,
+        }, jobAid);
+        jobId = snap.job_id;
+        paintSnap(snap);
+        if(snap.status === 'running') pollTimer = setTimeout(poll, 550);
+      }catch(err){
+        startBtn.disabled = false; stopBtn.style.display = 'none';
+        phaseEl.textContent = 'Failed to start: ' + ((err && err.message) || err);
+        Fastt.oops(err);
+      }
+    });
+
+    stopBtn.addEventListener('click', async function(){
+      if(!jobId) return;
+      stopBtn.disabled = true;
+      try{
+        var snap = await apost('/api/of/v2/auto-mute-creators/cancel/' + encodeURIComponent(jobId), {}, jobAid);
+        stopPoll();
+        paintSnap(snap);
+      }catch(err){ Fastt.oops(err); }
+      finally{ stopBtn.disabled = false; }
+    });
+
+    checkActive();
+  }
 
   // Mark every unread chat in the current scope read (sequential — OF rate-limits
   // parallel mark-reads). Optimistic clear + tab-badge refresh.
@@ -3162,12 +3444,15 @@ Fastt.ready(async function(){
       '<div class="phead">Composer</div>' +
       '<div class="prow' + (on ? ' on' : '') + '" data-t="ppv">' + (on ? 'Hide' : 'Show') + ' PPV / attachment row</div>' +
       '<div class="prow" data-t="clear">Clear draft + attachments</div>' +
-      '<div class="prow" data-t="sched">' + (scheduleOn ? 'Send now (leave schedule mode)' : 'Schedule this message') + '</div>',
+      '<div class="prow" data-t="sched">' + (scheduleOn ? 'Send now (leave schedule mode)' : 'Schedule this message') + '</div>' +
+      '<div class="pdiv"></div><div class="phead">Creators</div>' +
+      '<div class="prow" data-t="automute">🔇 Run auto-mute creators</div>',
       function(row){
         var t = row.getAttribute('data-t');
         if(t === 'ppv') $id('compX').classList.toggle('on');
         else if(t === 'clear'){ input.value = ''; clearAttachments(); sendBtn.classList.remove('active'); }
         else if(t === 'sched'){ scheduleOn = !scheduleOn; renderAttachments(); }
+        else if(t === 'automute'){ closePops(); openAutoMuteModal(); return; }
         closePops();
       });
   });
