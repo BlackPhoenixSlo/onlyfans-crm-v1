@@ -57,6 +57,8 @@ MILLICENTS_PER_INPUT_TOKEN = 0.042 / 1e6 * 100 * 100
 RESERVE_TOKENS = 4000
 
 IMG_EDGE = 768
+IMG_MIN_EDGE = 280
+IMG_MAX_EDGE = 1568
 IMG_QUALITY = 85
 IMG_TIMEOUT_S = 8.0
 IMG_MAX_BYTES = 8 * 1024 * 1024
@@ -255,6 +257,8 @@ def build_profile_summary(user: dict[str, Any], *, source: str = "onlyfans") -> 
 
 
 def _shrink_jpeg(raw: bytes, edge: int = IMG_EDGE, quality: int = IMG_QUALITY) -> bytes | None:
+    """Resize/pad profile image to satisfy Jev's dimension contract:
+    min(w, h) >= 280 and max(w, h) <= 1568."""
     if not raw or len(raw) > IMG_MAX_BYTES:
         return None
     try:
@@ -264,9 +268,19 @@ def _shrink_jpeg(raw: bytes, edge: int = IMG_EDGE, quality: int = IMG_QUALITY) -
             w, h = im.size
             if w < 16 or h < 16:
                 return None
-            k = min(edge / max(w, h), 1.0)
-            if k < 1.0:
-                im = im.resize((max(1, round(w * k)), max(1, round(h * k))), PImage.LANCZOS)
+            # Match vault_jev.shrink: scale so short edge >= 280 and long edge <= 1568.
+            k = max(edge / max(w, h), IMG_MIN_EDGE / min(w, h))
+            k = min(k, IMG_MAX_EDGE / max(w, h), 1.0 if min(w, h) >= IMG_MIN_EDGE else 9.0)
+            nw, nh = max(1, round(w * k)), max(1, round(h * k))
+            if (nw, nh) != (w, h):
+                im = im.resize((nw, nh), PImage.LANCZOS)
+            # Ultra-wide/tall banners can still have one side < 280 after capping the
+            # long side at 1568; pad onto a dark canvas so Jev never 400s on dimensions.
+            if nw < IMG_MIN_EDGE or nh < IMG_MIN_EDGE:
+                pw, ph = max(nw, IMG_MIN_EDGE), max(nh, IMG_MIN_EDGE)
+                canvas = PImage.new("RGB", (pw, ph), (20, 20, 20))
+                canvas.paste(im, ((pw - nw) // 2, (ph - nh) // 2))
+                im = canvas
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=quality)
             return buf.getvalue()
@@ -498,7 +512,7 @@ async def classify_with_jev(
         scores, ms = await _post_jev_system_one(account_id, fan_id, profile, messages, images)
         return scores, ms, None, used_imgs
     except llm_client.LLMHTTPError as e:
-        if images and e.status == 400 and _IMAGE_REJECT_SNIPPET in str(e).lower():
+        if images and e.status == 400:
             try:
                 scores, ms = await _post_jev_system_one(account_id, fan_id, profile, messages, {})
                 return scores, ms, None, []
@@ -1111,6 +1125,8 @@ def _page_items(resp: Any) -> tuple[list[dict[str, Any]], bool | None]:
         return [r for r in resp if isinstance(r, dict)], None
     if isinstance(resp, dict):
         rows = resp.get("list")
+        if not isinstance(rows, list):
+            rows = resp.get("users")
         if isinstance(rows, list):
             hm = resp.get("hasMore")
             return [r for r in rows if isinstance(r, dict)], (bool(hm) if hm is not None else None)
@@ -1123,33 +1139,46 @@ def _collect_candidates_blocking(
     *,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, bool], dict[int, dict[str, Any]]]:
-    """Fetch up to `limit` (default 1000) recent subscribers from OF, plus recent
-    chat metadata (`isMutedNotifications` + `lastMessage`) and any un-subbed
-    inbox chats (such as `creator_we_follow` promo spammers) within the cap."""
+    """Fetch up to `limit` (default 1000) most-recent subscribers from OF
+    (`/subscriptions/subscribers/latest`, falling back to `/subscriptions/subscribers`),
+    plus recent chat metadata (`isMutedNotifications` + `lastMessage`) and any
+    un-subbed inbox chats (such as `creator_we_follow` promo spammers) within the cap."""
     cap = max(1, min(int(limit or DEFAULT_SUBS_CAP), MAX_SUBS_CAP))
     candidates: list[dict[str, Any]] = []
     seen: set[int] = set()
     muted_by_id: dict[int, bool] = {}
     last_msg_by_id: dict[int, dict[str, Any]] = {}
 
-    # 1. Recent active subscribers (newest activity first).
+    # 1. Most recent subscribers (prefer `/subscriptions/subscribers/latest`, which
+    #    actually orders newest-first; `/subscriptions/subscribers` sorts ascending by id).
+    use_latest = hasattr(client, "latest_subscribers")
     offset = 0
     max_pages = max(1, (cap + SUBS_PAGE_SIZE - 1) // SUBS_PAGE_SIZE + 5)
     for _ in range(max_pages):
         if len(candidates) >= cap or (cancel_check and cancel_check()):
             break
         try:
-            page = client.subscribers(
-                type="active",
-                limit=SUBS_PAGE_SIZE,
-                offset=offset,
-                sort="-users.last_activity",
-            )
+            if use_latest:
+                page = client.latest_subscribers(limit=SUBS_PAGE_SIZE, offset=offset)
+            else:
+                page = client.subscribers(
+                    type="active",
+                    limit=SUBS_PAGE_SIZE,
+                    offset=offset,
+                    sort="-users.last_activity",
+                )
         except Exception as e:  # noqa: BLE001
+            if use_latest and offset == 0:
+                log.debug("creator_mute latest_subscribers failed, falling back to subscribers: %s", e)
+                use_latest = False
+                continue
             log.warning("creator_mute subscribers page offset=%d failed: %s", offset, e)
             break
         rows, has_more = _page_items(page)
         if not rows:
+            if use_latest and offset == 0:
+                use_latest = False
+                continue
             break
         added = 0
         for u in rows:
@@ -1213,9 +1242,16 @@ def _collect_candidates_blocking(
             lm = ch.get("lastMessage")
             if isinstance(lm, dict):
                 last_msg_by_id[fid] = lm
-            if fid not in seen and len(candidates) < cap:
-                seen.add(fid)
-                candidates.append(wu if wu.get("id") else {"id": fid})
+            if fid not in seen:
+                if len(candidates) < cap:
+                    seen.add(fid)
+                    candidates.append(wu if wu.get("id") else {"id": fid})
+                elif wu.get("subscribedBy") and not wu.get("subscribedOn") and not muted_by_id.get(fid):
+                    # Unmuted peer-creator we follow in our recent inbox: keep total <= cap
+                    # by placing them ahead of the oldest subscriber tail slot.
+                    seen.add(fid)
+                    candidates.insert(0, wu)
+                    candidates = candidates[:cap]
         if added_chat == 0 or has_more is False:
             break
         chat_offset += len(rows)

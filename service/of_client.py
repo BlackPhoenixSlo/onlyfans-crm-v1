@@ -923,6 +923,13 @@ class OFClient:
             params["filter[tips]"] = int(min_tips)
         return self.get_json(f"{API_BASE}/subscriptions/subscribers", params=params)
 
+    def latest_subscribers(self, *, limit: int = 20, offset: int = 0) -> dict:
+        """GET /api2/v2/subscriptions/subscribers/latest — most recent subscribers
+        (newest first). Unlike /subscriptions/subscribers (which returns ascending
+        user.id order), this returns {"users": [...], "offset": N, "hasMore": bool}."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset, "format": "infinite"}
+        return self.get_json(f"{API_BASE}/subscriptions/subscribers/latest", params=params)
+
     def following(self, *, type: str = "active", limit: int = 10, offset: int = 0,
                   format: str | None = "infinite") -> dict:
         """GET /api2/v2/subscriptions/subscribes — the accounts I subscribe TO.
