@@ -310,20 +310,13 @@ def _default_copy(ctx: dict[str, Any]) -> str:
     theme = ctx.get("theme") or "me"
     prev = ctx.get("prev_theme") or "last night"
     return {
-        "opener": f"easing into your week 😇 just {theme} today… but it builds all "
-                  f"week, trust me 🤭",
-        "build": f"you liked {prev} last night? 🙈 tonight it's {theme}, a lil more "
-                 f"of me…",
-        "reveal": f"ok no more teasing after {prev} 🙊 tonight i finally give you "
-                  f"{theme}",
-        "escalate": f"still thinking about {prev}? 🥵 tonight i take it further — "
-                    f"{theme}",
-        "heat": f"been building all week since {prev}… friday me is dangerous 😈 "
-                f"{theme} tonight",
-        "finish": f"this is what i promised you all week 🥵 {theme} — the finish. "
-                  f"after {prev} you earned it 💦",
-        "recap": "missed me this week? 😘 here's a lil taste of everything — it's "
-                 "all still waiting in your dms 💕",
+        "opener": f"starting u off dirty.. just {theme} today, wait till u see how filthy this week gets 😈",
+        "build": f"still hard from {prev} last night? 😈 tonight it's {theme}.. pull ur cock out n unlock it",
+        "reveal": f"done teasing u after {prev} 🥵 tonight i finally let u see {theme}.. open it rn",
+        "escalate": f"still stroking to {prev}? 🥵 tonight i get even dirtier — {theme}, unlock it n see",
+        "heat": f"been dripping all week since {prev}.. tonight im shameless 😈 {theme}, pull ur dick out",
+        "finish": f"this is the filthy payoff i promised u all week 🥵 {theme}.. after {prev} u earned it, unlock n stroke slow 😈",
+        "recap": "missed how slutty i got this week? 😈 heres a free taste.. the dirty stuff is waiting in ur dms",
     }.get(role, theme)
 
 
@@ -395,15 +388,17 @@ def _channels_for(role: str, price_cents: int, theme: str, *, combine: bool = Tr
 # ask requirement is the other half of the same incident: arc days were the
 # source of the 56 saved caption boxes with no unlock ask under them.
 MASS_CAPTION_BRIEF = (
-    "You are writing ONE caption for a MASS send / feed post that sells this "
-    "locked content to ALL your fans at once — not a 1:1 reply, so never answer a "
-    "specific message. lowercase, no quotes, no hashtags. it is one day of a "
-    "seven-day build that gets hotter each day, so you may call back to "
-    "yesterday's drop and make him NEED to unlock today. the content does not "
-    "expire and is not leaving: never claim a time, a deadline, a limited "
-    "window, or that anything disappears. the caption must carry a direct ask "
-    "to unlock or open it — a mood line alone is not a caption. "
-    "one line, occasionally two. punch the feeling; do not explain."
+    "You are writing ONE dirty, explicit caption for a MASS send / feed post that "
+    "sells this locked content to ALL your fans at once — not a 1:1 reply, so never "
+    "answer a specific message. lowercase texting voice ('u'/'ur'/'rn', '..' pauses), "
+    "no quotes, no hashtags. Write like filthy sexting, never tame ad copy: the words "
+    "alone must get him hard (dripping, throbbing, tits, ass, pussy, clit, cock) "
+    "matched strictly to what the facts actually show. Never invent garments, toys, "
+    "penetration, gushing or cumming that the facts do not list. It is one day of a "
+    "seven-day escalation that gets filthier each day, so call back to yesterday's "
+    "drop and make him NEED to unlock today. Never claim a time, deadline, expiry or "
+    "limited window. Must carry a direct filthy pull to unlock or open it. 1-2 short "
+    "lines; punch the feeling, never explain."
 )
 
 

@@ -128,34 +128,34 @@ def _pick(slots: dict, slot: str, weekday_name: str) -> dict:
 _DEFAULT_SLOTS: dict = {
     "default": {
         "morning_1": {"text": [
-            "morning loves ☀️ who's up early? 👀",
-            "good morning 💋 come start the day with me",
+            "woke up horny af.. u up n hard for me already? 😈",
+            "morning.. still in bed dripping, come talk dirty to me 🥵",
         ], "image": []},
         "morning_2": {"text": [
-            "heyy 🌸 online this morning? say hi 👀",
-            "mid-morning check-in 😏 who's around?",
+            "should i pull my top down rn or make u beg? 😏",
+            "u online rn? my pussy's way too bored this morning 👀",
         ], "image": []},
         "afternoon_1": {"text": [
-            "afternoon 😘 who's online? keep me company",
-            "midday already 👀 what are you all up to",
+            "cant stop touching myself rn.. u free to make it worse? 🥵",
+            "is ur lap free rn.. my ass is asking 😈",
         ], "image": []},
         "afternoon_2": {"text": [
-            "bored this afternoon? 😏 come chat",
-            "perfect timing 💕 i'm online right now",
+            "pssst u feeling horny n obedient right now? 😈",
+            "wanna jerk off with me rn or u gonna act shy? 😏",
         ], "image": []},
         "evening": {"text": [
-            "evening everyone 🍷 who's online? 👀",
-            "online tonight? come unwind with me 😉",
+            "u online tonight? wanna taste my pussy or pull my hair first? 😈",
+            "horny af rn.. would u fuck me if i was in front of u? 🥵",
         ], "image": []},
         "night": {"text": [
-            "up late? 🌙😏 i'm still here",
-            "late night crew 👀 who's awake with me",
+            "still awake? pull ur cock out n come play with me 😈",
+            "late night n soaked already.. can i bounce on ur dick rn? 🥵",
         ], "image": []},
     },
     "weekend": {
         "evening": {"text": [
-            "weekend vibes 🍷🔥 who's online tonight?",
-            "it's the weekend 😈 come play",
+            "weekend n im feeling way too slutty tonight.. u online? 😈",
+            "u free tonight? my panties r already barely staying on 🥵",
         ], "image": []},
     },
 }

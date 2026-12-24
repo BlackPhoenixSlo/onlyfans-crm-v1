@@ -129,9 +129,11 @@ def group_brief(group: dict[str, Any]) -> str:
         f"strongest piece; the rest are the same outfit and no more explicit.\n\n"
         f"{vault_ai_brief.SELLING_BRIEF}\n\n"
         f"Return STRICT JSON only, no markdown:\n{_SCHEMA}\n"
-        "The caption is what she DMs him — one line, her voice, lowercase is "
-        "fine, at most one emoji. Do not name a price. Do not mention how many "
-        "photos or videos there are."
+        "The caption is what she DMs him — ONE dirty, explicit, shameless texting line "
+        "in her voice (lowercase, 'u'/'ur'/'rn', '..' pauses, at most one emoji). Make "
+        "the words alone get him hard, matched strictly to what the facts show — never "
+        "tame or vague, never invent acts/garments/toys/cumming not in the facts. "
+        "Do not name a price. Do not mention how many photos or videos there are."
     )
 
 

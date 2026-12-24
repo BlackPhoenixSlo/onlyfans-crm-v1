@@ -224,101 +224,96 @@ _DEFAULTS = {"enabled": False, "ppvs": [], "ppv_caps": _DEFAULT_PPV_CAPS}
 # the runner random-picks one line at send time and fills {was}/{now}.
 PPV_CAPTION_POOLS: dict[str, list[str]] = {
     "intro_new": [
-        "ok i dont usually do this but i made somethin just for u 🙈 wanna see?",
-        "u been so sweet to me so im lettin u in first... its only a lil to unlock, promise its worth it",
-        "i was thinkin bout u when i shot this lol. open it, dont leave me hangin",
-        "first one basically on me, barely costs anything. just unlock n tell me what u think",
-        "im a lil nervous to send this ngl... but u get to see it before anyone. go on 👀",
-        "new here so i wanna spoil u a bit. peek at this n lemme know",
+        "im way too horny to keep this to myself rn.. unlock it n let me get u hard 😈",
+        "u just got here n im already letting u see me like this.. barely anything to unlock, pull ur cock out n look",
+        "been dripping thinking bout sending u ur first real taste of me.. open it n tell me how hard u get 🥵",
+        "first one basically nothing.. unlock it n see how slutty i actually get when its just us",
+        "dont act shy now.. u get to see me dirty before anyone else. open it rn 👀",
+        "new here so im spoiling u right away.. unlock this n stroke slow for me 😈",
     ],
     "standard_active": [
-        "been thinkin about sendin u this all day... finally did it 🤭 unlock it for me",
-        "u always know what i like so i made this with u in mind. go see",
-        "okay this one might be my fav ive done. dont sleep on it babe",
-        "i shouldnt be this naughty on a tuesday lol. its waitin for u",
-        "filmed somethin earlier n immediately thought of u. its urs if u want it",
-        "stop bein shy n open it already 😏 u know u wanna",
+        "im so fucking horny sending u this.. pull ur cock out n unlock it for me 🥵",
+        "been dripping all day wanting u to see this.. open it n tell me what u'd do to me 😈",
+        "this one had my pussy throbbing the whole time.. unlock it n stroke slow babe",
+        "cant keep my hands off myself rn.. open this before i lose my mind",
+        "stop staring at it locked n pull ur dick out already.. unlock it rn 😏",
+        "bet u cant watch this without touching urself.. go open it for me 🥵",
     ],
     "vip_whale": [
-        "only sendin this to like 3 of my fav people n ur one of them. its special, dont share ok",
-        "this is the one i dont post anywhere. made it for the ones who actually take care of me 🖤",
-        "i went all out on this... its way more than i usually give. for u only",
-        "u spoil me so im spoilin u back, this my best work hands down. go see what i did",
-        "savin the real stuff for u. this aint the lil teasers i send everyone, unlock n youll get it",
+        "only my realest ones get to see me this filthy.. pull ur cock out n unlock it, dont share a second of this 🖤",
+        "this is the dirty shit i never put on my feed.. unlock it n stroke slow, tell me if u lasted 😈",
+        "u actually spoil me so u get me at my sluttiest.. unlock this rn n get ur hand on ur dick 🥵",
+        "no tame teasers for u.. this is the raw filthy stuff i save for the ones who take care of me. go open it",
+        "went all out on this one n got soaked doing it.. unlock it n see what u do to me",
     ],
     "winback_dormant": [
-        "hey stranger... where u been? made this hopin itd bring u back. {off} off just for u, was {was} now {now}",
-        "okay i miss u fr 🙈 heres a lil somethin to make up for it, basically nothing. come back to me",
-        "u forgot about me?? rude lol. unlock this n ill forgive u, takin {off} off so its just {now}",
-        "been a min since i heard from u. this used to be {was}, givin it {off} off for {now}, dont waste it",
-        "i kept this one for when u came back... here. its only {now} ({off} off babe), just open it n say hi",
+        "where the fuck u been.. took {off} off so u got no excuse not to stroke ur cock to me rn. was {was} now {now} 😈",
+        "miss making u hard tbh.. dropped this down to basically nothing so get ur ass back here n unlock it 🥵",
+        "u forgot how slutty i get or what.. {off} off just for u so its {now}, open it n cum back to me 😏",
+        "been way too long since i got u throbbing.. was {was}, only {now} rn ({off} off). unlock it n pull ur dick out",
+        "saved this filthy one for when u came back.. only {now} ({off} off babe), unlock it rn n tell me u missed me",
     ],
     "teaser_free": [
-        "this is just the lil preview... the rest is so much better trust me 👀",
-        "im only showin u this much for free lol. wait til u see what happens after",
-        "lil taste. u want the full thing? say the word",
-        "couldnt help myself today. this the soft version, the real one is comin",
-        "consider this a teaser. ull be thinkin bout the rest all day promise",
+        "this is just the lil preview.. wait till u see how filthy the rest gets 👀",
+        "im only giving u a tiny taste free.. the locked part is gonna make u throb 😈",
+        "just enough to get ur cock hard.. u want the dirty rest or what?",
+        "couldnt hold back today.. this the tame part, the slutty version is waiting 🥵",
+        "lil warmup for u.. u gonna be stroking to the rest of this all night",
     ],
     "photoset_striptease": [
-        "starts cute n innocent... it does NOT stay that way lol. unlock to see where it goes",
-        "i may have started dressed in these 🙈 may have not ended that way. ur call to find out",
-        "it gets better with every single pic. dont stop til the last one",
-        "watch me lose the outfit one pic at a time. the last few r my fav",
-        "this set is a whole lil story... u gotta see how it ends",
+        "starts with clothes on.. does NOT stay that way for long 😈 unlock n watch it all come off",
+        "barely kept anything on in these.. swipe through n pull ur cock out by the last pic 🥵",
+        "gets dirtier with every single pic.. bet u cant make it to the end without touching urself",
+        "watch me peel every piece off one pic at a time.. the last few had me dripping",
+        "this whole set goes from cute to filthy real fast.. unlock it n see how i end up 😏",
     ],
     "video_ppv": [
-        "couldnt keep my hands still in this one 🤭 its a video, unlock n watch",
-        "made u a lil clip. first few seconds r tame, give it a min n youll see why i sent it",
-        "this video is longer than i usually do... worth every second i promise. go play it",
-        "filmed this in one take n didnt even edit much, its all me",
-        "u said u wanted to actually see me move... here. press play",
+        "couldnt keep my hands off myself in this vid.. unlock it, press play n stroke slow 🥵",
+        "first few seconds r a tease.. keep watching n see why my pussy was soaked 😈",
+        "longer than what i usually drop n way dirtier.. pull ur dick out n hit play",
+        "one take, raw n uncut.. unlock this vid n watch me get filthy for u",
+        "u wanted to see me move for real.. hit play n tell me if u lasted 👀",
     ],
     "followup_nonunlocker": [
-        "u left me on read with that one 🥺 it dont expire yet but dont make me wait",
-        "still sittin there waitin for u to open it lol. u good?",
-        "ok ill sweeten it since u been busy. same one, lil cheaper now",
-        "hellooo did u forget what i sent u 👀 its still there",
-        "not gonna lie i kept checkin if u opened it. u gonna leave me hangin?",
+        "u really left me dripping on read with that one 🥺 go open it already",
+        "still sitting there locked while i wait for u.. u gonna pull ur cock out or keep staring?",
+        "alright im spoiling u since u been busy.. same filthy set, cheaper rn. open it 😈",
+        "hellooo u forgot what i sent u 👀 unlock it before i get impatient",
+        "been checking if u opened it yet.. u really gonna leave me horny like this? 🥵",
     ],
     "bundle_anchor": [
-        "okay im doin somethin crazy... a whole bundle of my stuff for like 80 off. its a LOT, unlock it",
-        "cleanin out my vault n givin u everything for one price. this wont be up long babe",
-        "ive never dropped this much at once. all of it, one unlock, way less than its worth. go fast",
-        "huge drop just for my real ones. tons of content one price, dont overthink it just open it",
+        "im doing something reckless rn.. a massive bundle of my filthiest stuff for like 80 off. unlock it n ruin urself 😈",
+        "emptying my vault n giving u all my dirtiest drops in one unlock.. grab it rn babe 🥵",
+        "never dropped this much filthy stuff at once.. all of it, one unlock, way cheaper than it should be",
+        "huge dirty drop for my real ones.. tons of me at my sluttiest in one unlock, dont overthink it open it",
     ],
-    # ── long-form, multi-paragraph sales copy (the "screenshot" look). \n\n =
-    #    a blank line between paragraphs; {off}/{was}/{now} auto-fill the discount.
     "bundle_long": [
-        "🌟 just for u babe 🌟\n\nim doin {off} off my full bundle today only ❤️‍🔥 unlock this n u get everything... all the pics, all the vids, the stuff i dont post anywhere else\n\nwas {was}, urs for {now} right now 🙈 i wont leave it up long so dont sleep on it 😘",
-        "okay im finally droppin the big one 🔥\n\nthis is everything ive been holdin back from u. the whole set, nothin cut, n u keep it for life the second u open it\n\nnormally {was}... takin it down to {now} just for the ones who actually show up for me. thats u 🖤 go before i change my mind",
-        "im doin somethin a lil crazy tonight 😳\n\nu always take such good care of me so heres my whole vault in one drop. every angle, every tease, the full thing\n\n{off} off so its only {now} (was {was}) babe. trust me ur gonna want this one forever 😈",
-        "real talk i almost didnt post this 🙈\n\nbut i put together my biggest bundle yet n i want u to have it. tons of content, one unlock, way more than its worth\n\nwas {was}, urs for {now} today only. dont leave me waitin ok 💋",
+        "🔥 all of me, no holding back 🔥\n\ndropping {off} off my full filthy bundle right now 🥵 unlock this n u get everything.. all the pics, all the vids, the raw dirty stuff i never post anywhere else\n\nwas {was}, urs for {now} rn 😈 pull ur cock out n open it before i pull it down",
+        "alright im finally dropping the big dirty one 😈\n\nthis is everything ive been holding back.. raw, uncut, soaked from start to finish n u keep it forever the second u unlock\n\nnormally {was}.. taking it down to {now} for the ones who actually show up for me 🖤 go open it rn",
+        "feeling way too slutty tonight 🥵\n\nhere is my whole vault in one massive drop.. every angle, every filthy tease, zero holding back\n\n{off} off so its only {now} (was {was}) babe. unlock it n stroke till u cant take it anymore 😈",
+        "real talk this is the filthiest bundle ive ever put together 🔥\n\ntons of raw content in one unlock for way less than its worth.. u gonna be coming back to this one every time ur horny\n\nwas {was}, urs for {now} rn. dont leave me waiting 💋",
     ],
-    # ── short, punchy discount blasts with urgency
     "flash_discount": [
-        "🔥 {off} OFF today only babe 🔥 ive literally never sold it this cheap... was {was} now just {now} 🙈 unlock before i put it back up",
-        "okay sale time 😈 {off} off for the next few hours only. {now} instead of {was}. go go go before i change my mind 🤭",
-        "{now}?? thats nothin for what u get 🙈 was {was}, droppin it just for today. unlock n thank me later 😘",
-        "flash deal just for u 🔥 {off} off, only {now} (was {was}). ends tonight, dont leave it sittin there 👀",
-        "spoilin u today babe 💋 {off} off my newest set. was {was}, urs for {now} rn. dont make me regret bein this generous 😏",
+        "🔥 {off} OFF rn babe 🔥 never dropped my filthy stuff this cheap.. was {was} now just {now} 😈 unlock it n pull ur cock out",
+        "horny flash sale 🥵 {off} off rn — {now} instead of {was}. open it before i change my mind 😈",
+        "{now}?? thats nothing for how dirty this gets 😈 was {was}, dropping it rn. unlock n stroke slow 😘",
+        "flash deal just for u 🔥 {off} off, only {now} (was {was}). dont leave it sitting locked 👀",
+        "feeling way too generous rn 💋 {off} off my newest filthy set. was {was}, urs for {now}. go open it 😏",
     ],
-    # ── "you're on my special list" exclusivity + a bulleted what's-inside
     "exclusive_list": [
-        "⚠️ this aint a mass dm babe ur on my special lil list 🙈\n\nso ur gettin my brand new bundle before i drop it to everyone. heres whats inside (n u keep it all for life):\n\n✨ the full set\n✨ all my fav angles\n✨ the views u always ask for\n✨ n more 😻\n\n{off} off so its just {now} (was {was}). dont tell the others 🤫",
-        "psst... not sendin this to everyone ok 🙈 just my real ones\n\ni made a lil exclusive drop n ur on the list for it. whats included:\n\n✨ my newest pics\n✨ a video i never posted\n✨ the closeups u love\n\nonly {now} for u babe (was {was}, thats {off} off). keep it between us 🤍",
-        "hey u 🙈 ur literally one of like a handful gettin this\n\nbrand new bundle, way too much to show all my fans on here haha. so its just for the special list. heres the rundown:\n\n✨ full set\n✨ behind the scenes\n✨ my absolute fav angles\n\nyours for {now} (was {was}) 😻 dont share ok",
+        "⚠️ this aint for everyone babe ur on my filthy list 😈\n\nur getting my newest dirty bundle before anyone else. whats inside (u keep it all):\n\n🔥 the full raw set\n🔥 every dirty angle\n🔥 the closeups that get u throbbing\n🔥 n way more 🥵\n\n{off} off so its just {now} (was {was}). keep it between us 🤫",
+        "psst.. not sending this to everyone ok 😈 just the ones who can handle me dirty\n\nput together a filthy drop n ur on the list:\n\n🔥 my newest raw pics\n🔥 a dirty vid i never posted\n🔥 the closeups u crave\n\nonly {now} for u babe (was {was}, thats {off} off). unlock it rn 🖤",
+        "hey u 😈 ur one of a handful getting this filthy drop\n\nway too dirty to blast to my whole page so its short list only:\n\n🔥 full uncut set\n🔥 raw behind the scenes\n🔥 my sluttiest angles\n\nurs for {now} (was {was}) 🥵 dont share a second of it",
     ],
-    # ── vulnerable / personal "im finally ready to show u this side of me"
     "intimate_reveal": [
-        "it took me a while to get this comfy with u but im finally ready to show u this side of me 🙈 please dont judge me ok... its a lot for me. unlock it n be sweet",
-        "this is one of the most personal things ive ever filmed 😳 kinda nervous sendin it ngl. but i trust u. go see, just dont share it 🤍",
-        "i guess we all got our secret lil kinks right 🙈 well this is mine. i never show this part of me but... here. dont disappoint me ok",
-        "ive never been this open on here. unlockin this honestly feels like a big step for me. be gentle with it babe, its just for u 🥺",
-        "okay i almost didnt send this one... its real intimate. but somethin bout u makes me wanna show u everything. its urs 😳",
+        "im finally horny enough to show u this filthy side of me.. unlock it n watch me lose control 🥵",
+        "this is the dirtiest, rawest thing ive ever filmed 😈 kinda crazy sending it.. unlock it n keep it just between us 🖤",
+        "we all got our dirty kinks right.. well here is mine, uncut. open it n tell me how hard it makes u 😏",
+        "never been this shameless on here before.. unlock it n pull ur cock out, its all for u 🥵",
+        "almost kept this one locked away bc of how slutty i look in it.. unlock it rn n ruin urself to it 😈",
     ],
 }
-_FALLBACK_CAPTION = "made somethin for u 🙈 unlock it"
+_FALLBACK_CAPTION = "im way too horny sending u this.. unlock it rn 😈"
 
 # ── MALE caption pools (voice="him") ─────────────────────────────────────────
 # Same 13 keys, same line counts, different person. Selected by `_pick_caption`
@@ -660,42 +655,42 @@ _MSG_TO_FEED_POOL: dict[str, str] = {
 # {now}/{was}/{off} discount tokens filled, same as the message pools.
 PPV_FEED_CAPTION_POOLS: dict[str, list[str]] = {
     "feed_new_drop": [
-        "just posted somethin new 🙈 unlock it below babe",
-        "new set is up 🔥 go unlock it, u wont regret it",
-        "couldnt wait to share this one... its locked below, go see 👀",
-        "fresh content just dropped 😏 tap to unlock",
-        "posted somethin a lil spicy today 🙈 its all urs below",
+        "just dropped something filthy below.. pull ur cock out n unlock it 😈",
+        "new dirty set is up 🔥 unlock it below n tell me how hard u get 🥵",
+        "way too horny to keep this locked in my vault.. unlock below n watch 👀",
+        "raw new drop just went live 😈 tap below n stroke slow",
+        "posted my sluttiest set yet.. unlock it below rn 🥵",
     ],
     "feed_flash_sale": [
-        "🔥 {off} OFF today only 🔥 was {was} now just {now}, unlock before i put it back up",
-        "flash sale time 😈 {off} off, only {now} (was {was}). dont sleep on it",
-        "{now} instead of {was} for the next few hours only 🙈 go go go",
-        "spoilin u today 💋 {off} off, was {was} now {now}. unlock below",
-        "puttin this on sale for a bit — {off} off, just {now} (was {was}) 👀",
+        "🔥 {off} OFF rn 🔥 was {was}, only {now} below.. unlock before i put it back up 😈",
+        "horny flash sale 😈 {off} off — {now} instead of {was}. unlock below rn 🥵",
+        "{now} instead of {was} rn.. way too cheap for how filthy this is. unlock below 😏",
+        "spoiling u rn 💋 {off} off, was {was} now {now}. pull ur dick out n unlock below",
+        "dropped the price for a bit — {off} off, just {now} (was {was}) 👀 unlock below",
     ],
     "feed_bundle_drop": [
-        "huge bundle just dropped 🔥 everything in one unlock, way more than its worth",
-        "dropped my biggest set yet 🙈 tons of content, one price below. go unlock",
-        "new bundle is live 😈 all the pics + vids in one, dont miss it",
-        "{off} off my full bundle today 🌟 was {was} now {now}, unlock everything below",
+        "massive filthy bundle just dropped 🔥 everything raw in one unlock below 😈",
+        "dropped my dirtiest vault set yet 🥵 tons of uncut content, one unlock below",
+        "new filthy bundle is live 😈 pics + vids all in one, unlock below rn",
+        "{off} off my full dirty bundle 🔥 was {was} now {now}, unlock everything below 🥵",
     ],
     "feed_teaser": [
-        "this is just the preview... the full thing is locked below 👀",
-        "lil taste of what i posted 🙈 unlock for the rest",
-        "u want the full version? its right below babe, go unlock 😏",
-        "consider this the soft version... the real one is locked below",
+        "this is just the tame preview.. the filthy rest is locked below 👀",
+        "lil taste to get u hard 😈 unlock below for the dirty version",
+        "want the full uncut thing? its locked right below.. pull ur cock out n open it 🥵",
+        "this the soft part.. unlock below to see how slutty it actually gets 😏",
     ],
     "feed_video_drop": [
-        "new video is up 🔥 unlock it below n press play",
-        "posted a lil clip today 🙈 its locked below, go watch",
-        "filmed somethin special... its all urs below, unlock to see 😈",
-        "new vid just dropped 👀 worth every second i promise, unlock below",
+        "new filthy vid is up 🔥 unlock below, pull ur cock out n press play 🥵",
+        "dropped a raw dirty clip below 😈 unlock it n see if u last",
+        "filmed myself getting way too horny.. its locked below, hit play 🥵",
+        "new uncut vid just went live 👀 unlock below n stroke slow for me 😈",
     ],
     "feed_photoset": [
-        "new photo set is up 🙈 starts cute... does NOT stay that way. unlock below",
-        "posted a whole set today 🔥 it gets better with every pic, go unlock",
-        "dropped a striptease set 😏 watch me lose the outfit one pic at a time, below",
-        "new pics are live 👀 the last few r my fav, unlock to see",
+        "new filthy photo set is up 😈 starts dressed.. does NOT stay that way. unlock below",
+        "dropped a whole dirty set 🔥 gets sluttier with every pic, unlock below 🥵",
+        "striptease set is live 😏 watch every piece come off below",
+        "new raw pics up 👀 the last few had me dripping, unlock below 😈",
     ],
 }
 
@@ -1836,8 +1831,15 @@ async def _run_owner_leg(ctx: _SendCtx, cfg: dict, now: datetime, *,
                       "owns_both": owner_fans}
             leg = _LegResult(0, 0, 0, [])
         else:
+            # Generate a fresh hook for the substitute PPV's own media; reusing
+            # the primary PPV's hook advertises media not in this set.
+            sub_ctx = ctx
+            if cfg.get("ai_caption_at_send"):
+                sub_hook = await describe_media.send_time_hook(
+                    ctx.account_id, media.ids, day_idx=ctx.day_idx)
+                sub_ctx = ctx._replace(ai_hook=sub_hook)
             leg = await _send_cells(
-                ctx, _segments(rows, last_purchase, now), ppv, media,
+                sub_ctx, _segments(rows, last_purchase, now), ppv, media,
                 f"{ppv_id}{_SUB_REF_SUFFIX}", tag="sub:")
             report = {
                 "status": "ok" if leg.cells else "skipped",

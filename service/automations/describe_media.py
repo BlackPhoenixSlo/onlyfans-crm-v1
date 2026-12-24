@@ -84,23 +84,57 @@ _VIDEO_KINDS = ("video",)
 # own body. "sultry" is a word for a woman — a man writing sultry copy about
 # himself reads as someone impersonating one — and it is the only gendered span in
 # this prompt, so the rest is shared verbatim.
-_COPY_TONE = {"her": "sultry", "him": "blunt and filthy"}
+_COPY_TONE = {"her": "dirty, explicit, slutty", "him": "blunt and filthy"}
+
+_CAPTION_HEAT_HER = (
+    "HEAT (most important): the words alone must get him hard. Write like dirty "
+    "sexting, never tame ad copy. Be graphic, shameless and vivid about what the "
+    "facts show and what it does to your body (dripping, throbbing, soaking, tits, "
+    "ass, pussy, clit, cock, tongue, stretched out, gushing, cumming) — matched to "
+    "what is actually in the media. Extreme and specific, never mild: not 'naughty' "
+    "or 'come see' but the dirty visual and how horny it gets you; not 'wet' but "
+    "'dripping down my thighs'; never vague ('something special', 'my fav', "
+    "'dont sleep on it').\n"
+    "POV: you always speak as yourself ('i'/'my' is your body — pussy, tits, ass; "
+    "'u'/'ur' is him — his cock, his hands, his mouth). Casual texting voice: "
+    "lowercase, 'u'/'ur'/'rn', '..' pauses. Never read like a sales template.\n"
+)
+
+_CAPTION_HEAT_HIM = (
+    "HEAT (most important): write blunt, filthy, dominant sexting — never tame ad "
+    "copy. Be graphic and direct about what the facts show and what you do with it. "
+    "Casual texting voice, lowercase, never vague.\n"
+)
+
+
+def _caption_heat(voice: str = "her") -> str:
+    return (_CAPTION_HEAT_HIM
+            if str(voice or "").strip().lower() == "him"
+            else _CAPTION_HEAT_HER)
+
+
+def _caption_examples(voice: str = "her") -> str:
+    return (_CAPTION_EXAMPLES_HIM
+            if str(voice or "").strip().lower() == "him"
+            else _CAPTION_EXAMPLES)
 
 
 def _copy_system_prompt(voice: str = "her") -> str:
     tone = _COPY_TONE["him" if str(voice or "").strip().lower() == "him" else "her"]
     return (
-    "You write first-person sales copy for an OnlyFans creator's PPV send, from "
-    "the recorded facts about one piece of vault media:\n"
-    "  caption — 1 teasing line, no hashtags/@, <= 140 chars.\n"
-    f"  script  — 2-4 short sentences, {tone}, specific to what is shown, "
-    "<= 500 chars.\n"
-    'Respond with STRICT JSON only: {"caption": "...", "script": "..."}.'
+        "You write first-person dirty sales copy for an OnlyFans creator's PPV send, "
+        "from the recorded facts about one piece of vault media:\n"
+        f"  caption — 1 {tone} line, lowercase texting voice, no hashtags/@, <= 150 chars.\n"
+        f"  script  — 2-4 short sentences, {tone}, specific to what is shown, "
+        "<= 500 chars.\n"
+        + _caption_heat(voice)
+        + _CAPTION_GROUND_TRUTH
+        + _caption_examples(voice)
+        + 'Respond with STRICT JSON only: {"caption": "...", "script": "..."}.'
     )
 
 
-# Back-compat: the shipped female prompt, byte-identical.
-_COPY_SYSTEM_PROMPT = _copy_system_prompt("her")
+# Defined after `_CAPTION_REGISTER` below so `_copy_system_prompt` can include it.
 
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -128,23 +162,26 @@ _CAPTION_GROUND_TRUTH = (
     # small to call it proven, but it costs nothing and does not flatten the copy
     # (`detail` still returns "spread out on the red sheets in my black lace").
     # Selling a fan a red set that is not in the file is a refund, not a typo.
-    "GROUND TRUTH: never name a colour, garment, place, body part or act that is\n"
+    "GROUND TRUTH: never name a colour, garment, place, body part, toy or act that is\n"
     "not in the facts above. If the facts do not say it, you may not write it.\n"
-    # The nouns were only half of it. The facts carry no CLOCK — see the
-    # `project_prompt_clock_all_engines` finding, which is true of every engine
-    # here — so "tomorrow i lose it" (live, 2026-08-29, on a $3.99 send), "just
-    # shot this" and "only up for an hour" were all legal output from a rule that
-    # bans inventing a garment. A deadline nothing enforces is worse than a
-    # colour that is wrong: it trains a fan to read every urgency line as noise.
-    # True of the 1:1 lane too — that one has no clock either.
+    "If PENETRATION or a payoff act is absent (BUILD-UP ONLY), never claim\n"
+    "penetration, toys, fingering, gushing or cumming happens in the media — sell\n"
+    "what IS shown plus how wet and horny it makes you. If PARTNER PRESENT appears,\n"
+    "never pretend it is solo or that it is his cock in the clip.\n"
     "You do not know WHEN this was filmed, whether it expires, or whether it is\n"
     "leaving. Never claim a time, a deadline or a limited window.\n"
 )
 
 _CAPTION_EXAMPLES = (
     "Match the register of these (adapt to the facts, never copy them):\n"
-    '  "couldnt keep the red set on for long"\n'
-    '  "you caught me in the tub... come see"\n'
+    '  "tits out on my knees in just panties.. pussy already throbbing wishing ur hands were squeezing my ass"\n'
+    '  "jamming my toy deep till im dripping down my thighs.. u gonna last watching me take every inch?"\n'
+)
+
+_CAPTION_EXAMPLES_HIM = (
+    "Match the register of these (adapt to the facts, never copy them):\n"
+    '  "shirt off on the edge of the bed.. rock hard and done waiting"\n'
+    '  "stroking it slow straight to the finish.. see if u can keep up"\n'
 )
 
 # MASS ONLY, and it is spliced by `caption_style_prompt(audience="mass")` — never
@@ -161,6 +198,9 @@ _CAPTION_MASS_AUDIENCE = (
 )
 
 _CAPTION_REGISTER = _CAPTION_GROUND_TRUTH + _CAPTION_EXAMPLES
+
+# Back-compat: the shipped female prompt, byte-identical to `_copy_system_prompt("her")`.
+_COPY_SYSTEM_PROMPT = _copy_system_prompt("her")
 
 # Ordered. `_compose_boxes` cycles this tuple, so at the default 10 boxes the
 # mix lands 3 detail / 3 house / 2 blunt / 2 question — the most grounded style
@@ -182,17 +222,17 @@ CAPTION_OPEN_RULE = ("OPEN with the most specific visual detail from the facts "
 _CAPTION_STYLE_RULES = {
     # Opens on the single most specific thing the vision model actually saw, so
     # the line could not have been written about any other clip in the vault.
-    "detail": ("ONE {tone} line <= 100 chars. " + CAPTION_OPEN_RULE + "\n"
+    "detail": ("ONE {tone} line <= 145 chars. " + CAPTION_OPEN_RULE + "\n"
                "At most ONE emoji, only if it earns its place.\n"),
     # Pure register — lets the examples carry the shape.
-    "house": ("ONE {tone} line <= 110 chars.\nAt most ONE emoji.\n"),
+    "house": ("ONE {tone} line <= 155 chars.\nAt most ONE emoji.\n"),
     # The shortest thing that still sells. No emoji at all: at this length one
     # emoji is a third of the line.
-    "blunt": ("ONE {tone} line <= 70 chars, NO emoji, no hashtags/@. "
-              "Say the thing plainly. Shorter always wins.\n"),
-    # Never states what the media shows — the open IS the answer.
-    "question": ("ONE {tone} line <= 110 chars ending in a QUESTION he wants "
-                 "answered. Never state what the media shows outright.\n"),
+    "blunt": ("ONE {tone} line <= 95 chars, NO emoji, no hashtags/@. "
+              "Say the dirty thing plainly. Shorter always wins.\n"),
+    # Ends in a dirty yes-question he wants answered.
+    "question": ("ONE {tone} line <= 145 chars ending in a dirty yes-question "
+                 "that makes him want to unlock. Never vague.\n"),
 }
 
 
@@ -244,12 +284,14 @@ def caption_style_prompt(style: str, voice: str = "her", *,
     """
     tone = _COPY_TONE["him" if str(voice or "").strip().lower() == "him" else "her"]
     rule = _CAPTION_STYLE_RULES.get(style) or _CAPTION_STYLE_RULES["detail"]
-    register = (_CAPTION_GROUND_TRUTH + _CAPTION_MASS_AUDIENCE + _CAPTION_EXAMPLES
+    examples = _caption_examples(voice)
+    register = (_CAPTION_GROUND_TRUTH + _CAPTION_MASS_AUDIENCE + examples
                 if str(audience or "").strip().lower() != "1to1"
-                else _CAPTION_REGISTER)
-    return ("You write first-person sales copy for an OnlyFans creator's PPV "
+                else (_CAPTION_GROUND_TRUTH + examples))
+    return ("You write first-person dirty sales copy for an OnlyFans creator's PPV "
             "send, from the recorded facts about one piece of vault media.\n"
             "  caption - " + rule.format(tone=tone)
+            + _caption_heat(voice)
             + register
             + 'Respond with STRICT JSON only: {"caption": "..."}.')
 
