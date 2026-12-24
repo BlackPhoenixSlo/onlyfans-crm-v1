@@ -9059,8 +9059,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                      else "show" if (bio_was_asked or bio_asks_now) else "hide")
             # Run Jev only after `kind` and `_hook_plan` are finalized so
             # no-sale beats never pay for Jev or receive selling hints.
+            _jev_text = (
+                c.last_in_text
+                or (c.last_body if c.last_body in _REACTION_LABELS.values() else "")
+            )
             _jev_adv = await lane.advise(
-                fan_id, c.last_in_text, c.messages, at=c.last_in_at,
+                fan_id, _jev_text, c.messages, at=c.last_in_at,
                 already_ask=vault_ask,
                 blocked=seller_off or kind in _TURNS_NOT_SELLING or bool(_hook_plan),
             )

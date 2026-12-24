@@ -40,9 +40,10 @@ _QUESTIONS: dict[str, dict[str, Any]] = {
                 "He says show me, send me, let me see, can I see, I want to see your body "
                 "or a part of it, or asks where her content is or how to unlock it; he asks "
                 "her to send him something even if vague (send me something, something fun, "
-                "a surprise); he complains he cannot see her naked or that her feed or page "
-                "shows nothing nude; or he begs or says please right after `her_last_line` "
-                "or `thread` shows she held back or teased showing him something"
+                "a surprise, clues/proof of her body); he asks what she is wearing right now "
+                "or complains she never sends him anything or nothing nude; he brings up a "
+                "specific video/photo he wants; or he begs, hints, or says please right after "
+                "`her_last_line` or `thread` shows she held back or teased showing him something"
             ),
             "false": (
                 "He only compliments her, says what he would do to her, says he is looking "
@@ -68,12 +69,17 @@ _QUESTIONS: dict[str, dict[str, Any]] = {
         ),
         "criteria": {
             "true": (
-                "He says yes, send it, he wants it, he will unlock or buy it, asks her to "
-                "show him what she teased, or says he already unlocked it"
+                "He says yes, sure, send it, he wants it, he will unlock or buy it, asks her "
+                "to show him or give clues/hints about what she teased, sends a heart/like "
+                "reaction (e.g. '[he liked your last message ❤️]') ONLY when `her_last_line` "
+                "explicitly offered or asked if she should tease/show him more, follows up "
+                "eagerly ('?', 'well?') after a sexual tease, or says he already unlocked it"
             ),
             "false": (
-                "He turns it down, ignores it and talks about something else, or only asks "
-                "what it is"
+                "He turns it down, ignores it and talks about something else, only asks "
+                "what it is, or reacts/likes a normal casual message (greetings, gym, "
+                "goodnight, small talk) where `her_last_line` did NOT offer or tease showing "
+                "him anything"
             ),
         },
     },
@@ -86,6 +92,7 @@ _WARN_MAX = 256
 _BACKOFF_S = 60.0
 _BACKOFF_MAX = 128
 _THREAD_MAX = 10
+_BURST_MAX = 5
 
 _HINT_LABELS: dict[str, str] = {
     "wants_content": "he subtly asked or hinted to see/get your content or body",
@@ -165,11 +172,10 @@ def build_state(
     *,
     pending_offer: str | None = None,
 ) -> dict[str, Any]:
-    """Build the minimal Jev System One state from a fan's message + recent thread."""
+    """Build the minimal Jev System One state from the fan's unanswered burst + recent thread."""
     fan_clean = _clean(fan_text, 500)
-    thread_rows: list[dict[str, str]] = []
-    her_last = "none"
-    for entry in list(history or [])[-_THREAD_MAX:]:
+    parsed: list[tuple[bool, str]] = []
+    for entry in list(history or []):
         if isinstance(entry, tuple) and len(entry) >= 2:
             direction, body = str(entry[0] or ""), _clean(entry[1], 300)
         elif isinstance(entry, dict):
@@ -180,12 +186,34 @@ def build_state(
             body = _clean(getattr(entry, "body", ""), 300)
         if not body:
             continue
-        is_her = direction.lower() in ("out", "her")
-        if is_her:
-            her_last = body
-        thread_rows.append({"from": "her" if is_her else "fan", "text": body})
+        parsed.append((direction.lower() in ("out", "her"), body))
+
+    # Drop trailing outbound rows that landed after his latest inbound (e.g. mass
+    # broadcasts) so her_last_line stays what he actually replied to.
+    last_fan_idx = max((i for i, (is_her, _) in enumerate(parsed) if not is_her), default=None)
+    if last_fan_idx is not None:
+        parsed = parsed[:last_fan_idx + 1]
+
+    window = parsed[-_THREAD_MAX:]
+    thread_rows = [{"from": "her" if is_her else "fan", "text": body} for is_her, body in window]
+    her_last = next((body for is_her, body in reversed(window) if is_her), "none")
+
+    burst: list[str] = []
+    if last_fan_idx is not None:
+        for is_her, body in reversed(window):
+            if is_her:
+                break
+            burst.append(body)
+        burst.reverse()
+        burst = burst[-_BURST_MAX:]
+    if fan_clean:
+        if not burst:
+            burst = [fan_clean]
+        elif burst[-1] != fan_clean and not fan_clean.startswith(burst[-1]):
+            burst = (burst + [fan_clean])[-_BURST_MAX:]
+
     return {
-        "fan_new_messages": [fan_clean] if fan_clean else [],
+        "fan_new_messages": burst,
         "thread": thread_rows,
         "her_last_line": her_last,
         "pending_offer": _clean(pending_offer, 200) or "none",
