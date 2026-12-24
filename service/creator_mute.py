@@ -113,9 +113,15 @@ _BASE_QUESTIONS: dict[str, dict[str, Any]] = {
             "false": (
                 "An ordinary fan/subscriber who consumes content rather than running a model/"
                 "creator page: plain fan username (often u12345678 or a guy's handle), 0 or "
-                "negligible posts, empty or personal fan bio, ordinary personal/casual avatar "
-                "(or no images), and fan-like messages (flirting with our model, complimenting "
-                "her, asking about her, chatting as a customer)."
+                "few posts, empty or personal fan bio (e.g. 'here to explore my kinks', "
+                "'California dude', 'just chilling', 'don't know what to say'), ordinary "
+                "personal/casual avatar (or no images), and fan-like messages (flirting with "
+                "our model, complimenting her, asking about her, chatting as a customer). "
+                "IMPORTANT: On OnlyFans, ordinary fans frequently carry is_verified=true, "
+                "is_performer=true, is_real_performer=true, or can_earn=true even with 0-3 "
+                "posts and no storefront — those OF flags ALONE are NOT evidence of a model; "
+                "only answer true if their bio, active posts, page images, or messages clearly "
+                "show them presenting or promoting as a creator/model/agency."
             ),
         },
     },
@@ -242,7 +248,9 @@ def build_profile_summary(user: dict[str, Any], *, source: str = "onlyfans") -> 
         "videos_count": _int_val(user.get("videosCount")),
         "audios_count": _int_val(user.get("audiosCount")),
         "medias_count": _int_val(user.get("mediasCount")),
-        "favorites_count": _int_val(user.get("favoritesCount")),
+        # Only expose favorites_count when the user actually has posts — on 0-post
+        # fan accounts OF reports huge totals that mislead Jev into seeing creator traction.
+        "favorites_count": _int_val(user.get("favoritesCount")) if _int_val(user.get("postsCount")) > 0 else 0,
         "subscribers_count": _int_val(user.get("subscribersCount")),
         "has_stories": bool(user.get("hasStories")),
         "has_pinned_posts": bool(user.get("hasPinnedPosts")),
@@ -552,7 +560,7 @@ def _deterministic_rule(
     posts = profile["posts_count"]
     media_total = profile["photos_count"] + profile["videos_count"] + profile["audios_count"]
 
-    if price > 0:
+    if price > 0 and posts >= 5:
         return (
             True,
             "rule:paid_creator_page",
@@ -638,13 +646,19 @@ def _decide_from_jev(
         parts.append(f"img {round(p_img * 100)}%")
     score_txt = " · ".join(parts)
 
-    is_model = (
-        p_model >= 0.70
-        or p_promo >= 0.75
-        or (p_model >= 0.55 and p_img >= 0.75)
-        or (p_model >= 0.55 and _has_creator_profile_flags(profile))
-    )
-    top_score = max(p_model, p_promo, p_img if p_model >= 0.55 else 0.0)
+    posts = int(profile.get("posts_count") or 0)
+    has_bio = bool((profile.get("bio") or "").strip())
+    if p_promo >= 0.75:
+        is_model = True
+    elif p_img >= 0.70 and p_model >= 0.70:
+        is_model = True
+    elif posts >= 3 and p_model >= 0.80:
+        is_model = True
+    elif p_model >= 0.92 and (has_bio or posts >= 1 or p_img >= 0.45):
+        is_model = True
+    else:
+        is_model = False
+    top_score = max(p_model, p_promo, p_img if p_model >= 0.70 else 0.0)
     if is_model:
         why = f"Jev {score_txt} — model/creator detected"
     else:
@@ -694,10 +708,13 @@ def _format_db_messages(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 def _format_live_messages(msgs: list[dict[str, Any]], fan_id: int) -> list[dict[str, Any]]:
+    """Keep ONLY messages positively sent by `fan_id`. OF's `skip_users=all`
+    often omits `fromUser.id` on outbound messages — never treat an unattributed
+    message as inbound from the fan."""
     out: list[dict[str, Any]] = []
     for m in reversed(msgs):
         fu = m.get("fromUser") or {}
-        if fu.get("id") is not None and str(fu.get("id")) != str(fan_id):
+        if fu.get("id") is None or str(fu.get("id")) != str(fan_id):
             continue
         raw_body = str(m.get("text") or m.get("rawText") or "")
         text = _strip_html(raw_body)[:280]
@@ -933,15 +950,21 @@ async def evaluate_and_automute_one(
                 user.update(fetched)
         except Exception as e:  # noqa: BLE001
             log.warning("creator_mute get_user failed account=%s fan=%s: %s", aid, fid, e)
-            if not user:
+            err_s = str(e)
+            is_404 = (
+                getattr(getattr(e, "response", None), "status_code", None) == 404
+                or "404 " in err_s
+                or "User not found" in err_s
+            )
+            if is_404 or not user:
                 return _base_item(
                     verdict="error",
                     is_model=False,
                     muted_now=False,
-                    method="error:get_user",
+                    method="error:not_found" if is_404 else "error:get_user",
                     score=None,
                     jev_scores=None,
-                    reason=f"profile lookup failed: {str(e)[:120]}",
+                    reason=("user deleted / not found (404)" if is_404 else f"profile lookup failed: {err_s[:120]}"),
                     signals={"spend_usd": 0.0, "source": source},
                     jev_error=None,
                 )
