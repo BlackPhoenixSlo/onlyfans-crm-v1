@@ -17,11 +17,11 @@ default, for the reason `rhythm.tz_offset_for` gives.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -49,6 +49,7 @@ READ_MAX_S = 30.0
 THINK_S = (1.0, 3.0)
 TYPE_WPM = 38.0
 POLL_S = 2.0
+FETCH_LIMIT = 20
 
 # Fans send one thought as two or three messages. The job starts this long after
 # the first so the burst is answered once; reading time absorbs the wait.
@@ -160,8 +161,7 @@ def typing_seconds(text: str) -> float:
 
 
 async def hold(account_id: str, fan_id: int, *, quiet_s: float, typing_s: float,
-               typing_indicator: bool,
-               look: Callable[[], Awaitable[str]]) -> str:
+               typing_indicator: bool, look: LastLook) -> str:
     """Wait like she is reading, then typing, and keep one eye on the thread.
     Returns "" when the bubble may go out, else why it must not."""
     steps: list[tuple[float, bool]] = []
@@ -170,7 +170,10 @@ async def hold(account_id: str, fan_id: int, *, quiet_s: float, typing_s: float,
         while left > 0:
             steps.append((min(POLL_S, left), visible))
             left -= POLL_S
-    for step, visible in steps or [(0.0, False)]:
+    steps = steps or [(0.0, False)]
+    for n, (step, visible) in enumerate(steps, 1):
+        if n == len(steps):
+            await look.fetch()
         await hold_with_typing(account_id, fan_id, step, typing_indicator=visible)
         if reason := await look():
             return reason
@@ -211,8 +214,9 @@ class LastLook:
     `mid_reply` narrows it once our first bubble is out: from there on only a human
     stepping in stops her. A fan answering bubble one does not cut the thought."""
 
-    def __init__(self, account_id: str, fan_id: int, inbound_at: datetime | None,
-                 *, ignore_welcome: bool = False):
+    def __init__(self, client, account_id: str, fan_id: int,
+                 inbound_at: datetime | None, *, ignore_welcome: bool = False):
+        self.client = client
         self.account_id, self.fan_id = str(account_id), int(fan_id)
         self.inbound_at = inbound_at
         self.neutral = TURN_NEUTRAL_KINDS | ({"welcome"} if ignore_welcome else frozenset())
@@ -224,6 +228,40 @@ class LastLook:
         self.mid_reply = True
         if message_id:
             self.own_ids.add(int(message_id))
+
+    async def fetch(self) -> None:
+        """Store what a chatter just sent him from the OF app or another tool.
+
+        OF pushes us no event for those, so the scrape brings them in minutes later —
+        after an instant reply has gone out on top of them. Stored, not only noticed:
+        the ordinary sweep decides about him next and must see the same thread. Blasts
+        (`isFromQueue`) are left to the scrape. A failed read never holds a reply."""
+        if self.inbound_at is None:
+            return
+        import automation_executor as ax
+        try:
+            data = await asyncio.to_thread(
+                lambda: self.client.get_messages(self.fan_id, limit=FETCH_LIMIT))
+            own = str(self.client.user_id)
+            theirs = {
+                int(m["id"]): m for m in (data.get("list") or [])
+                if m.get("id") and not m.get("isFromQueue")
+                and str((m.get("fromUser") or {}).get("id")) == own
+                and (at := ax._parse_iso(m.get("createdAt"))) and at > self.inbound_at
+            }
+            if not theirs:
+                return
+            async with get_session() as s:
+                known = set((await s.execute(select(Message.message_id).where(
+                    Message.account_id == self.account_id,
+                    Message.fan_id == self.fan_id,
+                    Message.message_id.in_(theirs)))).scalars())
+                for mid in theirs.keys() - known - self.own_ids:
+                    await ax._upsert_message(
+                        s, self.account_id, self.fan_id, own, theirs[mid])
+        except Exception:
+            log.warning("instant last look: live read failed account=%s fan=%s",
+                        self.account_id, self.fan_id, exc_info=True)
 
     async def __call__(self) -> str:
         if self.inbound_at is None:

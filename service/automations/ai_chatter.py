@@ -7912,7 +7912,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         sent_ok = False
         look = (_instant_hours.LastLook(
-                    account_id, fan_id, c.last_in_at,
+                    client, account_id, fan_id, c.last_in_at,
                     ignore_welcome=(fan_id in turn_handoff_ids))
                 if c.instant else None)
         try:
