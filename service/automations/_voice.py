@@ -403,7 +403,9 @@ _FACT_PLACEHOLDERS: dict[str, dict[str, str]] = {
         "relationship": "single",
         "kids": "none",
         "family": "mum, one older brother",
+        "looks": "long brown hair, green eyes, nose stud",
         "tattoos": "script on her ribs, small rose on left wrist",
+        "pets": "one black cat",
         "kinks": "you fill this in — Enrich never guesses",
         "limits": "you fill this in — Enrich never guesses",
     },
@@ -414,7 +416,9 @@ _FACT_PLACEHOLDERS: dict[str, dict[str, str]] = {
         "relationship": "single",
         "kids": "none",
         "family": "mum, one older brother",
+        "looks": "short dark hair, beard, brown eyes",
         "tattoos": "sleeve on his right arm, script across his chest",
+        "pets": "a brown boxer dog",
         # Not examples at all — an instruction, and identical in both lanes on
         # purpose: 🪄 Enrich never proposes either.
         "kinks": "you fill this in — Enrich never guesses",

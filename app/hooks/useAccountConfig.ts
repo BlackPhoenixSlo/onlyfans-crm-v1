@@ -104,6 +104,8 @@ export interface PersonaFactField {
   label: string;
   /** Enrich never proposes these: a business decision, or photographic evidence. */
   operator_only: boolean;
+  /** Enrich fills it only from the described vault photos, never from the persona. */
+  from_photos?: boolean;
   /** Editor hint. Server-side so the 26 keys are enumerated exactly once. */
   placeholder: string;
 }
@@ -194,6 +196,10 @@ export interface EnrichResult {
   proposed: Record<string, string>;
   /** known + proposed — what Save would store. */
   facts: Record<string, string>;
+  /** Photo-read slots → how many vault photos/videos show it. */
+  photos_seen?: Record<string, number>;
+  /** Where the written persona and the photos disagree. */
+  photo_conflicts?: string[];
   /** Resolved IN CODE from the city/country, never model-guessed. null = ambiguous.
    *  Names her PLACE; the clock the account stores is the offset below. */
   timezone: string | null;

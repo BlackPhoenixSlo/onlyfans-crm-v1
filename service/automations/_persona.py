@@ -115,30 +115,31 @@ PERSONA_FACT_FIELDS: tuple[tuple[str, str], ...] = (
     ("relationship", "Relationship"),                # [325] the most-asked of all
     ("kids", "Kids"),                                # [163] binary — catastrophic to flip
     ("family", "Family"),                            # [82]
-    # Fans read tattoos off her photos — body art is VISIBLE EVIDENCE, so there
-    # is a picture to check her answer against. Operator-only, like the two
-    # below. [179]
+    # Fans read these three off her photos — VISIBLE EVIDENCE, so there is a picture
+    # to check her answer against. See PERSONA_FACTS_FROM_PHOTOS. [tattoos: 179]
+    ("looks", "Looks"),
     ("tattoos", "Tattoos"),
+    ("pets", "Pets"),
     # ── Operator-only (see PERSONA_FACTS_OPERATOR_ONLY) ──
     ("kinks", "What she's into"),                    # [65] and it saturates the sample
     ("limits", "What she won't do"),                 # fans don't ask, they PUSH
 )
 
-# Slots the 🪄 enrich pass must NEVER propose. Two different reasons, both learned
-# the hard way:
+# Slots the 🪄 enrich pass must NEVER propose: a BUSINESS decision. A model guessing
+# either invents a limit that costs a sale or agrees to something the creator never
+# offers.
+PERSONA_FACTS_OPERATOR_ONLY: frozenset[str] = frozenset({"kinks", "limits"})
+
+# Slots Enrich may fill ONLY from her described photos (`_photo_facts`), never from
+# the persona text:
 #
-#   kinks / limits — a BUSINESS decision. A model guessing either invents a limit
-#       that costs a sale or agrees to something the creator never offers.
-#
-#   tattoos — PHOTOGRAPHIC EVIDENCE. Caught live on 2026-07-25: asked to enrich
+#   PHOTOGRAPHIC EVIDENCE. Caught live on 2026-07-25: asked to enrich
 #       the graded vault, the model answered `tattoos: "None"` while 77 of her 138
 #       described vault items are tagged `tattoo` and 13 name a position outright
 #       ("revealing a tattooed forearm"). Every other slot here is unfalsifiable
 #       persona fiction — a fan cannot check where she grew up. Body art he can
-#       see, which makes a confident wrong answer worse than a blank one. This
-#       slot belongs to the vault-sourced pass; until that exists, the operator
-#       fills it.
-PERSONA_FACTS_OPERATOR_ONLY: frozenset[str] = frozenset({"kinks", "limits", "tattoos"})
+#       see, which makes a confident wrong answer worse than a blank one.
+PERSONA_FACTS_FROM_PHOTOS: frozenset[str] = frozenset({"looks", "tattoos", "pets"})
 
 # The editor hints for these slots — the example text under each box — live in
 # `_voice._FACT_PLACEHOLDERS`, one lane each, read through `fact_placeholders()`.
@@ -268,7 +269,13 @@ _ASKS_ABOUT_HER_RE = re.compile(
     r"how old (are|r) (you|u)|your age|what'?s your name|your real name|"
     r"where (do|are) (you|u) (live|from)|where (you|u) (live|from)|what city|"
     r"live alone|who do (you|u) live with|"
-    r"do (you|u) have (a )?(boyfriend|kids|children|tattoos?)|are (you|u) (single|married)|"
+    r"do (you|u) have (a |any )?(boyfriend|kids|children|tattoos?|piercings?|pets?|dogs?|cats?)|"
+    r"(your|ur) (dogs?|cats?|pets?|pupp(y|ies))|"
+    r"are (you|u) (single|married|a natural)|"
+    r"(your|ur) (natural |real )?(hair|eye) colou?r|"
+    r"what colou?r (is|are|r) (your|ur) (natural |real )?(hair|eyes?)|"
+    r"(ten[ée]s|tienes) (alg[úu]n )?(tatuajes?|piercings?)|"
+    r"de qu[ée] color (es|son|ten[ée]s|tienes) (tu|tus|el|los) (pelo|cabello|ojos)|"
     r"what do (you|u) do for|your job|do (you|u) work|did (you|u) grow up|"
     r"your family|your (mom|mum|dad|brother|sister)|"
     r"cu[áa]ntos a[ñn]os ten[ée]s|cuantos a[ñn]os tienes|tu edad|tu nombre|"

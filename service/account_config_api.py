@@ -33,10 +33,12 @@ import audience_include
 import llm_client
 import media_cotag
 from auth import assert_account_owned
-from automations import rhythm  # tz_offset_for — the ONE clock resolver
+from automations import _photo_facts, rhythm  # tz_offset_for — the ONE clock resolver
 from automations._common import (  # what a NULL `model` runs, + the pinnable keys
     DEFAULT_MODEL, MODEL_PURPOSES, PURPOSE_DEFAULT_MODELS)
-from automations._persona import PERSONA_FACT_FIELDS, PERSONA_FACTS_OPERATOR_ONLY
+from automations._persona import (
+    PERSONA_FACT_FIELDS, PERSONA_FACTS_FROM_PHOTOS, PERSONA_FACTS_OPERATOR_ONLY,
+)
 from brain_defaults import brain_defaults
 from db.engine import get_session
 from db.models import (AccountAiConfig, AudienceEnrollment, AutomationRule,
@@ -89,7 +91,7 @@ def _persona_facts_operator_only() -> frozenset[str]:
 
 def _persona_fact_meta(voice: object) -> list[dict[str, Any]]:
     """The creator-canon fields as editor metadata: {key, label, operator_only,
-    placeholder}. Single source of truth — the BrainPanel renders entirely from
+    from_photos, placeholder}. Single source of truth — the BrainPanel renders entirely from
     this. The placeholder rides along because a separate 26-key map in TypeScript
     is a second enumeration to forget.
 
@@ -110,7 +112,9 @@ def _persona_fact_meta(voice: object) -> list[dict[str, Any]]:
     # bound by the same import-time assert.
     labels, placeholders = fact_labels(voice), fact_placeholders(voice)
     return [{"key": k, "label": labels.get(k, label),
-             "operator_only": k in operator_only, "placeholder": placeholders[k]}
+             "operator_only": k in operator_only,
+             "from_photos": k in PERSONA_FACTS_FROM_PHOTOS,
+             "placeholder": placeholders[k]}
             for k, label in _persona_fact_fields()]
 
 
@@ -318,7 +322,7 @@ async def get_account_config(account_id: str = Query(...)) -> dict[str, Any]:
         # sharp end: BrainPanel's `defaultsWithImages` preserves `voice` across a
         # refill but copies the persona and the six time-of-day lines wholesale,
         # so one click turned a male account into a 22-year-old woman with the
-        # right value still in the voice dropdown. 2024813 was seeded that way
+        # right value still in the voice dropdown. ACCOUNT_ID_2 was seeded that way
         # and ran her yoga/beach/cat lines under a red-pill-dom persona.
         "defaults": brains[cfg["voice"]],
         # Both lanes, because "Reset to defaults" must follow the CREATOR DROPDOWN,
@@ -814,7 +818,7 @@ async def audience_admit(body: _AudienceAdmitBody = Body(...)) -> dict[str, Any]
 
 
 # ── 🪄 Enrich: fill the creator canon from what we already know ────────
-# The gaps in a free-text persona are exactly what fans probe. NovaFree's said
+# The gaps in a free-text persona are exactly what fans probe. the graded vault's said
 # "Born and raised in Argentina" with NO city, so a fan asking where she grew up
 # got an improvisation, and a 966-turn thread walked Argentina → Chile → Córdoba
 # before he stopped believing her. This proposes values for the empty slots.
@@ -834,7 +838,8 @@ async def audience_admit(body: _AudienceAdmitBody = Body(...)) -> dict[str, Any]
 # may set. Derived from the same constants the validator and the UI read, so the
 # prompt cannot ask the model for a key the writer would drop.
 _ENRICH_KEYS = ", ".join(
-    k for k, _ in PERSONA_FACT_FIELDS if k not in PERSONA_FACTS_OPERATOR_ONLY
+    k for k, _ in PERSONA_FACT_FIELDS
+    if k not in PERSONA_FACTS_OPERATOR_ONLY | PERSONA_FACTS_FROM_PHOTOS
 )
 
 def _enrich_system(voice: object) -> str:
@@ -882,9 +887,9 @@ def _enrich_system(voice: object) -> str:
         "stated. Never leave a slot empty merely because the persona did not "
         "spell it out — that is the slot you are here to fill.\n"
         "- Do NOT output a timezone, an offset, or a time — those are computed.\n"
-        "- NEVER output `tattoos` at all — not a description and not \"none\". "
-        "Body art is visible in "
-        f"{p.possessive} photos, so both an invented tattoo and a wrongly denied "
+        "- NEVER output `looks`, `tattoos` or `pets` at all — not a description and not "
+        "\"none\". They are visible in "
+        f"{p.possessive} photos, so an invented tattoo and a wrongly denied "
         "one are things a fan can see are false.\n"
         # DERIVED, never retyped. This list used to be a literal spelled out three
         # lines below the two constants it restates — both imported at the top of
@@ -892,8 +897,8 @@ def _enrich_system(voice: object) -> str:
         # of them was enforced anywhere. They had not drifted yet; that is the
         # only reason this is a cheap fix rather than a bug hunt.
         f"Keys: {_ENRICH_KEYS}.\n"
-        "NEVER output `kinks`, `limits` or `tattoos` — the first two are the "
-        "creator's own business decision, and the third is visible in "
+        "NEVER output `kinks`, `limits`, `looks`, `tattoos` or `pets` — the first two are "
+        "the creator's own business decision, and the others are visible in "
         f"{p.possessive} photos."
     )
 
@@ -958,7 +963,7 @@ async def enrich_account_config(body: EnrichBody = Body(...)) -> dict[str, Any]:
     proposed: dict[str, str] = {}
     operator_only = _persona_facts_operator_only()
     for key, _label in _persona_fact_fields():
-        if key in operator_only:
+        if key in operator_only or key in PERSONA_FACTS_FROM_PHOTOS:
             continue        # the model does not get to author these — see the note
         val = proposed_raw.get(key)
         if isinstance(val, (list, tuple)):
@@ -966,6 +971,17 @@ async def enrich_account_config(body: EnrichBody = Body(...)) -> dict[str, Any]:
         val = "" if val is None else str(val).strip()
         if val and not known.get(key):
             proposed[key] = val[:240]
+
+    # What the photos show. A failure here costs these slots, not the proposal.
+    seen: dict[str, Any] = {"facts": {}, "conflicts": []}
+    try:
+        seen = await _photo_facts.read(
+            body.account_id, profile={"persona": persona, "facts": known},
+            voice=voice, model=model)
+    except Exception:
+        log.exception("persona photo facts failed account=%s", body.account_id)
+    from_photos = {k: v for k, v in seen["facts"].items() if not known.get(k)}
+    proposed.update({k: v["value"] for k, v in from_photos.items()})
 
     merged = {**known, **proposed}
 
@@ -993,6 +1009,8 @@ async def enrich_account_config(body: EnrichBody = Body(...)) -> dict[str, Any]:
         "known": known,          # already locked in — shown greyed
         "proposed": proposed,    # only the newly filled slots
         "facts": merged,         # what Save would store
+        "photos_seen": {k: v["photos"] for k, v in from_photos.items()},
+        "photo_conflicts": seen["conflicts"],
         "timezone": tz,          # None ⇒ ambiguous, the UI asks
         "timezone_changed": tz_changed,
         "current_timezone": row.timezone,

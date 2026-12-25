@@ -410,6 +410,7 @@ export default function BrainPanel() {
   const previewM = useAutomationPreview();
   const enrichM = useEnrichPersona();
   const [enrichMsg, setEnrichMsg] = useState<string | null>(null);
+  const [photoConflicts, setPhotoConflicts] = useState<string[]>([]);
   // Which keys the last 🪄 run filled — highlighted so the operator reviews the
   // PROPOSED values rather than the ones they already wrote themselves.
   const [enrichedKeys, setEnrichedKeys] = useState<string[]>([]);
@@ -783,17 +784,23 @@ export default function BrainPanel() {
   async function runEnrich() {
     if (!accountId || !form) return;
     setEnrichMsg(null);
+    setPhotoConflicts([]);
     try {
       const res = await enrichM.mutateAsync({ account_id: accountId });
       const filled = Object.keys(res.proposed ?? {});
       setForm((f) => (f ? { ...f, persona_facts: res.facts ?? {} } : f));
       setEnrichedKeys(filled);
+      setPhotoConflicts(res.photo_conflicts ?? []);
       const clockChanged = res.utc_offset !== clock;
       if (typeof res.utc_offset === "number" && clockChanged) {
         setClock(res.utc_offset);
       }
       const bits: string[] = [];
       bits.push(filled.length ? `filled ${filled.length} field${filled.length === 1 ? "" : "s"}` : "nothing left to fill");
+      for (const [key, n] of Object.entries(res.photos_seen ?? {})) {
+        const label = factFields.find((f) => f.key === key)?.label ?? key;
+        bits.push(`${label.toLowerCase()} read from ${n} photos`);
+      }
       if (typeof res.utc_offset === "number" && clockChanged) {
         bits.push(`clock → ${utcLabel(res.utc_offset)}` +
                   (res.timezone ? ` (${res.timezone})` : ""));
@@ -1174,7 +1181,7 @@ export default function BrainPanel() {
                 className="rounded border border-border px-2 py-1 text-[11px] hover:bg-bg-hover disabled:opacity-40"
                 title={
                   form.persona
-                    ? "Fill the empty fields from the persona, and work out the timezone from the city. Nothing is saved until you press Save."
+                    ? "Fill the empty fields from the persona, looks, tattoos and pets from the described vault photos, and work out the timezone from the city. Nothing is saved until you press Save."
                     : "Write the persona first — enrich fills the gaps in it."
                 }
               >
@@ -1186,11 +1193,14 @@ export default function BrainPanel() {
               material to relate to a fan with. A blank field is one the model will
               improvise, differently each time it scrolls out of the conversation.
               Ordered by how often fans actually ask. 🔒 fields are yours alone; Enrich
-              never guesses those.
+              never guesses those. 📷 fields are only ever read off the vault photos.
             </p>
             {enrichMsg ? (
               <p className="text-[11px] text-amber-400">{enrichMsg}</p>
             ) : null}
+            {photoConflicts.map((c) => (
+              <p key={c} className="text-[11px] text-red-400">Fix one of them: {c}.</p>
+            ))}
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {factFields.map((f) => {
                 const filled = enrichedKeys.includes(f.key);
@@ -1201,6 +1211,14 @@ export default function BrainPanel() {
                       {filled ? (
                         <span className="ml-1 text-amber-400" title="Just proposed by Enrich — check it before saving">
                           •
+                        </span>
+                      ) : null}
+                      {f.from_photos ? (
+                        <span
+                          className="ml-1"
+                          title="Fans can check this against the photos. Enrich fills it only when at least 3 described vault photos show it — run Describe media first if it stays empty."
+                        >
+                          📷
                         </span>
                       ) : null}
                       {f.operator_only ? (
