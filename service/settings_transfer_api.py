@@ -581,6 +581,14 @@ def _sanitize_config_clone(cfg: dict, rep: _Report) -> dict:
             blob["enabled"] = False
             rep.visited.add(base + (col, "enabled"))
 
+    # Instant reply hours run on their own switch inside the webhook blob, so the
+    # master forced off above does not silence them.
+    hours = (cfg.get("webhook_config_json") or {}).get("instant_hours")
+    if isinstance(hours, dict) and "enabled" in hours:
+        rep.config_flags_forced_off["webhook_config_json.instant_hours.enabled"] = hours["enabled"]
+        hours["enabled"] = False
+        rep.visited.add(base + ("webhook_config_json", "instant_hours", "enabled"))
+
     # style_config_json is NOT an _ENABLED_FLAG_BLOB — it has no single `enabled`
     # master, and its flags were all FREE prompt-level layers, so a clone could
     # safely inherit them. `consistency_*` broke that assumption: it is the first

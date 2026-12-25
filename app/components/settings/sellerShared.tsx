@@ -36,7 +36,7 @@ import { type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import { cn } from "@/lib/utils";
 // Display only — this tab READS the account's clock and never writes it.
-import { utcLabel, zoneLabel } from "@/lib/creatorClock";
+import { storedClock, utcLabel, zoneLabel } from "@/lib/creatorClock";
 import { useSaveStyleConfig, useStyleConfig } from "@/hooks/useStyleConfig";
 import {
   SaveRow, loadGateNote, type SaveControl,
@@ -823,7 +823,8 @@ export function RhythmSection({ cfg, set, tz, utcOffset, derived, effective,
   houseDefault?: [string, string];
 }) {
   const [advanced, setAdvanced] = useState(false);
-  const tzKnown = !!tz.trim() || utcOffset !== 0;
+  const clock = storedClock(utcOffset, tz);
+  const tzKnown = clock !== null || !!tz.trim();
   const noSleep = !!cfg.rhythm_no_sleep;
   // No-sleep mode needs no timezone, so it can be enabled with none set.
   const canEnable = tzKnown || noSleep;
@@ -888,9 +889,9 @@ export function RhythmSection({ cfg, set, tz, utcOffset, derived, effective,
       {!noSleep && (
         <div className="flex items-center gap-2 text-xs text-fg-dim pl-6 flex-wrap">
           <span>Creator clock</span>
-          {utcOffset !== 0 ? (
+          {clock !== null ? (
             <span className="text-fg">
-              {utcLabel(utcOffset)}
+              {utcLabel(clock)}
             </span>
           ) : tz ? (
             <span className="text-amber-400" title="This account still runs on a legacy IANA timezone. Open the Brain and pick the creator's place to make it one fixed clock.">

@@ -38,6 +38,20 @@ export function utcLabel(offsetHours: number): string {
   return `UTC${offsetHours >= 0 ? "+" : ""}${offsetHours}`;
 }
 
+/** The stored fixed clock, or null when none is set. An offset of 0 alone means
+ *  "not set", so a real UTC+0 clock is stored as 0 plus the zone "UTC". */
+export function storedClock(
+  utcOffset: number | null | undefined, tz: string | null | undefined,
+): number | null {
+  if (utcOffset) return utcOffset;
+  return tz?.trim() === "UTC" ? 0 : null;
+}
+
+/** The two columns that store `offset` (null = no clock). The reverse of `storedClock`. */
+export function clockColumns(offset: number | null): { utc_offset: number; timezone: string | null } {
+  return { utc_offset: offset ?? 0, timezone: offset === 0 ? "UTC" : null };
+}
+
 /**
  * A zone's offset RIGHT NOW, as minutes AND its display label.
  *

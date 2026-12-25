@@ -63,7 +63,7 @@ import dataclasses
 import json
 import logging
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from random import Random
 import re
 from datetime import datetime, timedelta
@@ -89,8 +89,8 @@ from db.models import (
 )
 from llm_client import LLMCapExceeded
 from . import _daylog  # what SHE did today — the creator-side twin of recent_events
-from . import (_ghost, _stepout, cat_stickers, pacing, rhythm, script_packs,
-               upsell)
+from . import (_ghost, _instant_hours, _stepout, cat_stickers, pacing, rhythm,
+               script_packs, upsell)
 # The reply-volume leash — both gates, the spend rules that lift them, and the
 # verdict ledger. Re-exported under these names because `fans.py` (the status
 # endpoint) and the tests reach for them as `ai_chatter.X`, and because reading the
@@ -1313,7 +1313,7 @@ class _Cand:
         "last_in_mid", "turn", "pic_back_at", "last_bcast_idx", "splices",
         "answered_after_in",
         # ── decisions this sweep made ───────────────────────────────────
-        "reply_start",
+        "reply_start", "instant",
     )
 
     def __init__(self, fan_id: int):
@@ -1382,11 +1382,16 @@ class _Cand:
         #             delivery-talk stripper lets "just sent u one" stand)
         #   "resume"  a rhythm resume job: the stored wake_at WAS the decision
         #   "rhythm"  rhythm's reply-start sampler owns bubble 0
+        #   "instant" his message landed inside an instant reply block
         #   "none"    rhythm is off — the flat typing hold, as it always was
         # A per-fan fact, so it lives on the candidate and not in `run()`'s flat
         # local scope. Default "none" so a hand-built `_Cand` (the tests, the
         # status endpoint) reads the unbound answer.
         self.reply_start = "none"
+        # Instant reply hours own the pace of the WHOLE reply (`_instant_hours`).
+        # Its own field because a "bound" turn can be instant too: the picture still
+        # was bubble 0, and the words after it still follow at once.
+        self.instant = False
         # HIS first message on this thread — the warm-up clock. Deliberately not
         # `first_at` (the oldest row of ANY direction): that is our own welcome, and
         # the conversation does not start until he answers it.
@@ -3602,8 +3607,9 @@ async def _thread_moved_on(account_id: str, fan_id: int,
     AFTER this line, not before it, is the pacing: the rhythm hold (up to
     `INLINE_MAX_S`) and the typing indicator are awaited in `hold_with_typing` on
     the way to the wire, so a chatter who answers during those two minutes is not
-    caught by anything. That window is open today and named in
-    plans/stale-drop-loop §8; this call is not what closes it.
+    caught by anything. That window is named in plans/stale-drop-loop §8. An instant
+    reply closes it (`_instant_hours.hold` looks every two seconds); the ordinary
+    lane still has it.
 
     Returns "" when the turn is still ours, else the reason — a string so the caller
     can count the two apart, because they mean different things about the system.
@@ -4044,9 +4050,23 @@ async def _expire_open_offer(client, account_id: str, offer: ContentOffer,
     return unsent
 
 
+_offers_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
 async def _resolve_open_offers(account_id: str, client, cfg: dict,
                                *, dry_run: bool,
                                only_fan_ids: set[int] | None = None) -> dict:
+    """`_resolve_open_offers_locked`, one run at a time per account. An instant
+    reply may overlap the sweep, and two watchers reading the same paid offer
+    would deliver it twice."""
+    async with _offers_locks[str(account_id)]:
+        return await _resolve_open_offers_locked(
+            account_id, client, cfg, dry_run=dry_run, only_fan_ids=only_fan_ids)
+
+
+async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
+                                      *, dry_run: bool,
+                                      only_fan_ids: set[int] | None = None) -> dict:
     """The unlock watcher — runs every tick BEFORE candidate filtering (a fan
     doesn't have to speak to unlock). Three signals, in cost order: tips since
     offered_at (transactions table, real-time via the tip hook — LEGACY ROWS
@@ -6983,6 +7003,9 @@ class _SelectionInputs:
     sla_s: int
     stepout: "_stepout.Config"
     takeover: bool
+    # ── instant reply hours: None when the account has none ─────────────
+    hours: "_instant_hours.InstantHours | None" = None
+    instant_tried: "dict[int, datetime]" = dataclasses.field(default_factory=dict)
 
     def in_active_sale(self, fid: int) -> bool:
         return _in_active_sale(fid, open_by_fan=self.open_by_fan,
@@ -7078,7 +7101,13 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
         # in the send loop as the LAST fan's answer). Every site that used to
         # re-derive "rhythm on, not a resume, not bound" reads the one name.
         bound = c.pic_back_at is not None and now - c.pic_back_at <= _BUBBLE_WINDOW
-        c.reply_start = ("bound" if bound else "resume" if rhythm_resume
+        c.instant = (inp.hours is not None
+                     and (c.last_dir == "in" or fan_id in turn_handoff_ids)
+                     and inp.hours.covers(c.last_in_at, now,
+                                          grace_s=sla_s if mode == "backup" else 0,
+                                          tried_at=inp.instant_tried.get(fan_id)))
+        c.reply_start = ("bound" if bound else "instant" if c.instant
+                         else "resume" if rhythm_resume
                          else "rhythm" if rhythm_on else "none")
         if fan_id in blacklist:
             sel["skipped_listed"] += 1
@@ -7108,7 +7137,12 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
         if rhythm_on and not rhythm_resume and not forced:
             _rs = rstates.get(fan_id)
             if _rs is not None and _rs.wake_at is not None:
-                if _rs.wake_at > now:
+                if c.instant:
+                    # He wrote inside a block: the pause is over, whatever it was for.
+                    if not dry_run:
+                        await _save_rhythm(account_id, fan_id, wake_at=None, deferrals=0)
+                        _rs.wake_at, _rs.deferrals = None, 0
+                elif _rs.wake_at > now:
                     # STILL PAUSED — unless he wrote again and this is a step-out, the
                     # one silence a fan is allowed to interrupt. `_stepout_gate` clears
                     # the row itself, so a broken pause skips the elapsed branch below
@@ -7231,7 +7265,7 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
             # upsert to anchor. Unlike every other discretionary silence in the
             # product this one fires on a fan who is owed an answer; that is the
             # feature, and the exemptions inside the gate are what keep it sane.
-            if ghost_on and await _ghost_gate(
+            if ghost_on and not c.instant and await _ghost_gate(
                     account_id, c, rstates.get(fan_id), ghost_cycle, now,
                     in_active_sale=inp.in_active_sale(fan_id),
                     paid_at=money_at.get(fan_id)):
@@ -7455,6 +7489,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     clock_tz = rhythm.tz_offset_for(getattr(cfg_row, "timezone", None),
                                     getattr(cfg_row, "utc_offset", None))
     tz_off = clock_tz if rhythm_on else None
+    hours = _instant_hours.from_row(cfg_row)
+    # A full sweep queues the fans it owes an instant reply (below) instead of
+    # answering them in line. A run already scoped to named fans answers them itself.
+    sweep = not (dry_run or only_fan_ids or force_ids)
     # HER calendar day, for the opener ration (_openers.DAILY_CAP). Same offset the
     # prompt clock uses; an account with no timezone yields "" and the ration does
     # not apply, which is the pre-ration behaviour rather than a guessed boundary.
@@ -7704,8 +7742,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         engage_old=engage_old, gate_cents=gate_cents, ghost_on=ghost_on,
         ghost_cycle=ghost_cycle, promo_spam=promo_spam, resume_h=resume_h,
         rhythm_on=rhythm_on, rhythm_resume=rhythm_resume, sla_s=sla_s,
-        stepout=stepout, takeover=takeover,
+        stepout=stepout, takeover=takeover, hours=hours,
+        instant_tried=(await _instant_hours.tried(account_id, _PURPOSE)
+                       if hours is not None and sweep else {}),
     ))
+    instant_handed_off = 0
+    if sweep and any(c.instant for c in candidates):
+        instant_handed_off = await _instant_hours.hand_off(
+            account_id, _PURPOSE, [c.fan_id for c in candidates if c.instant], payload)
+        candidates = [c for c in candidates if not c.instant]
 
     # Longest-waiting fan first — backup mode is an SLA queue, not a popularity
     # contest (welcome_chatter_for_info sorts by volume; here fairness wins).
@@ -7790,6 +7835,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # sender is racing us, and one number would hide that.
     draft_outcomes: Counter = Counter()
     stale_drops: Counter = Counter()
+    instant_replies = 0     # replies paced by the instant reply hours
     cover_lines_sent = 0    # "sorry babe was in the shower 🚿" before the reply
     stickers_sent = 0       # cat reaction gifs delivered (incl. sticker-only replies)
     price_errors = 0        # §4.1: priced attaches OF rejected → offer dropped, resent unpriced
@@ -7865,14 +7911,28 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             skipped_locked += 1
             continue
         sent_ok = False
+        look = (_instant_hours.LastLook(
+                    account_id, fan_id, c.last_in_at,
+                    ignore_welcome=(fan_id in turn_handoff_ids))
+                if c.instant else None)
         try:
+            # With instant hours on, this run may overlap another one for the same
+            # account, and that one may have answered him since `_gather` read the
+            # thread. The lease is ours now, so what we read here holds.
+            if hours is not None:
+                _moved = await (look() if look is not None else _thread_moved_on(
+                    account_id, fan_id, c.last_in_at,
+                    ignore_welcome=(fan_id in turn_handoff_ids)))
+                if _moved:
+                    stale_drops[_moved] += 1
+                    continue
             # ── The draft this fan's deferring tick already paid for. Placed HERE,
             # after every candidate gate and the lease, so a replay is held to the
             # same bar as a fresh reply (blacklist, paused, muted, cadence, quota,
             # cooldown) and cannot slip a message past a guard that closed while he
             # was parked. Any outcome outside `_DRAFT_HANDLED` falls through and
             # regenerates, which is exactly the old behaviour.
-            if draft_ready:
+            if draft_ready and not c.instant:
                 outcome = await _replay_draft(
                     client, account_id, c, rstates.get(fan_id), payload,
                     typing_wpm=typing_wpm, typing_indicator=typing_indicator,
@@ -9751,7 +9811,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # typing_delay_seconds() is still the helper that feeds it, and with
             # rhythm off the hold below is byte-identically what it was.
             rst = rstates.get(fan_id)
-            cover_line: str | None = rhythm_cover if rhythm_resume else None
+            cover_line: str | None = (rhythm_cover if rhythm_resume and not c.instant
+                                      else None)
             first_delay: float | None = None
             # `parts` is empty only on a sticker-only reply. It still goes through
             # rhythm: a gif IS her answer, and it must be paced like one. Skipping it
@@ -9937,9 +9998,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # On a TURN HANDOFF the welcome bubble that ate his reply is newer
             # than his inbound BY CONSTRUCTION, so without the exemption this last
             # look would drop every handoff reply the turn gate just admitted.
-            _moved = await _thread_moved_on(
+            _moved = await (look() if look is not None else _thread_moved_on(
                 account_id, fan_id, c.last_in_at,
-                ignore_welcome=(fan_id in turn_handoff_ids))
+                ignore_welcome=(fan_id in turn_handoff_ids)))
             if _moved:
                 stale_drops[_moved] += 1
                 log.info("ai_chatter dropped a generated reply account=%s fan=%s "
@@ -9958,6 +10019,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             teaser_msg_id: int | None = None
             send_failed = False
             first_no_id = False
+            stopped = ""            # instant only: why a bubble was held back
             for idx, part in enumerate(parts):
                 # The LAST bubble carries the offer attach: free media for a
                 # teaser; locked media + free pitch text (locked_text=False —
@@ -10032,6 +10094,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # ppv drop were — which was harmless while a bubble held ~10s and
                     # is not once one can hold 90.
                     budget_s=max(0.0, _RUN_INLINE_BUDGET_S - run_inline_s))
+                if c.instant:
+                    typing_s = _instant_hours.typing_seconds(part)
+                    quiet_s = (_instant_hours.quiet_seconds(
+                        c.last_body, c.last_in_at, datetime.utcnow(), random.Random())
+                        if idx == 0 else 0.0)
+                    pace = pacing.Pace(total_s=quiet_s + typing_s, quiet_s=quiet_s)
                 # `added_s` is 0 on every unpaced path (rhythm's bubble, pacing off),
                 # so it doubles as "did pacing run here" — see pacing.Pace.
                 run_inline_s += pace.added_s
@@ -10060,11 +10128,19 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         run_inline_s += float(drop) - float(pace.total_s)
                         pace = pacing.silent_hold(float(drop), typing_s, pace_cfg)
                     ppv_drops += 1
-                await hold_with_typing(account_id, fan_id, pace.total_s,
-                                       typing_indicator=typing_indicator,
-                                       quiet_s=pace.quiet_s,
-                                       think_at_s=pace.think_at_s,
-                                       think_for_s=pace.think_for_s)
+                if look is not None:
+                    stopped = await _instant_hours.hold(
+                        account_id, fan_id, quiet_s=pace.quiet_s,
+                        typing_s=pace.total_s - pace.quiet_s,
+                        typing_indicator=typing_indicator, look=look)
+                    if stopped:
+                        break
+                else:
+                    await hold_with_typing(account_id, fan_id, pace.total_s,
+                                           typing_indicator=typing_indicator,
+                                           quiet_s=pace.quiet_s,
+                                           think_at_s=pace.think_at_s,
+                                           think_for_s=pace.think_for_s)
                 try:
                     result = await asyncio.to_thread(
                         lambda p=part, kw=kwargs: client.send_message(fan_id, p, **kw))
@@ -10123,6 +10199,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         emit_live=True,
                     )
                     sent_ok = True
+                    if look is not None:
+                        look.sent(int(msg_id))
                     if offer_item is not None and idx == len(parts) - 1:
                         offer_msg_id = int(msg_id)  # the unlock watcher's anchor
                     if teaser is not None and idx == len(parts) - 1:
@@ -10132,6 +10210,16 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     break
             if send_failed:
                 continue
+            if stopped:
+                stale_drops[stopped] += 1
+                log.info("ai_chatter held back a bubble account=%s fan=%s at=%d/%d "
+                         "reason=%s", account_id, fan_id, idx + 1, len(parts), stopped)
+                if not sent_ok:
+                    continue
+                # A chatter stepped in mid-reply. What landed counts as the reply;
+                # whatever was still to ride on it does not go out.
+                parts = parts[:idx]
+                offer_item = teaser = sticker_tag = _pack_plan = None
             if first_no_id and not sent_ok:
                 errors += 1
                 reason = await quarantine_if_undeliverable(client, account_id, fan_id)
@@ -10277,6 +10365,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # regen so his notes get built now instead of never.
             await _maybe_bootstrap_profile(account_id, fan_id)
             sent += 1
+            instant_replies += c.instant
             # The picture play is spent for the cooldown — burn it, so a long thread
             # never re-dares. Stamped on CONFIRMED send, not on the decision, so a
             # failed send leaves the dare still owed.
@@ -10618,6 +10707,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "drafts_stored": drafts_stored,
         "draft_outcomes": dict(draft_outcomes),
         "stale_drops": dict(stale_drops),
+        # Instant reply hours: replies paced by them in this run, and fans the sweep
+        # gave a job of their own.
+        "instant_replies": instant_replies,
+        "instant_handed_off": instant_handed_off,
         # Selection-pass counter (see the block above): she is mid-pause for this
         # fan — `wake_at` is still in the future.
         "rhythm_waiting": sel["rhythm_waiting"],

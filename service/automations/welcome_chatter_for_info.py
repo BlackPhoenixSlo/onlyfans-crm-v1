@@ -63,6 +63,7 @@ import json
 import logging
 import random
 import re
+from collections import Counter
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
@@ -71,6 +72,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import automation_executor as ax  # _make_client / _parse_iso / fan-lease seams
 import llm_client                  # call .chat at runtime so tests can patch it
 from . import _daylog  # what SHE did today — the creator-side twin of recent_events
+from . import _instant_hours
 from . import _language
 from . import _customs
 from . import _voice  # whose voice this account writes in (NULL → 'her')
@@ -619,7 +621,7 @@ async def _load_mid_funnel_fans(account_id: str) -> set[int]:
 class _Candidate:
     __slots__ = ("fan_id", "fan_msg_n", "last_dir", "last_body", "messages",
                  "last_in_at", "last_out_at", "farewell",
-                 "last_in_body", "turn")
+                 "last_in_body", "turn", "instant")
 
     def __init__(self, fan_id: int):
         self.fan_id = fan_id
@@ -646,6 +648,8 @@ class _Candidate:
         # DEFERRED to the send loop (where the lease is held) so his last message
         # from this lane can be the gather-close PPV instead of silence.
         self.farewell = False
+        # His message landed inside an instant reply block (`_instant_hours`).
+        self.instant = False
         # When each side last spoke. This lane never needed them — it replies to
         # whoever spoke last and lets the model read recency out of the transcript.
         # `upsell.qualify` does need them: a thread with no inbound TIME is "stale"
@@ -1806,6 +1810,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     fans: dict[int, Fan] = {int(f.fan_id): f for f in fan_rows}
 
     now = datetime.utcnow()
+    hours = await _instant_hours.load(account_id)
+    from .ai_chatter import _thread_moved_on  # lazy: cycle
+    # Same split as ai_chatter: a full sweep queues the fans it owes an instant
+    # reply, a run scoped to named fans answers them itself.
+    sweep = not (dry_run or only_fan_ids or force_ids)
+    instant_tried = (await _instant_hours.tried(account_id, _PURPOSE)
+                     if hours is not None and sweep else {})
     candidates: list[_Candidate] = []
     skipped_listed = 0      # blacklist / skip_list / paused
     skipped_not_turn = 0    # we (or nobody) spoke last
@@ -1894,7 +1905,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # reply budget postpones is simply re-marked next tick.
             if not _gather_done(f, asked_f) and c.fan_msg_n >= _MAX_FAN_MESSAGES:
                 c.farewell = True
+        c.instant = hours is not None and hours.covers(
+            c.last_in_at, now, tried_at=instant_tried.get(fan_id))
         candidates.append(c)
+
+    instant_handed_off = 0
+    if sweep and any(c.instant for c in candidates):
+        instant_handed_off = await _instant_hours.hand_off(
+            account_id, _PURPOSE, [c.fan_id for c in candidates if c.instant], payload)
+        candidates = [c for c in candidates if not c.instant]
 
     # Deterministic order; most-recent-talkers first via inbound volume.
     candidates.sort(key=lambda x: (-x.fan_msg_n, x.fan_id))
@@ -1915,6 +1934,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     skipped_locked = 0
     skipped_cooldown = 0
     skipped_banned = 0      # compliance word filter tripped in "block" mode
+    instant_replies = 0     # replies paced by the instant reply hours
+    stale_drops: Counter = Counter()   # turns that stopped being ours, by reason
     errors = 0
     cap_hit = False
     # The vault sell lane: config, permission, counter snapshot, budget and tally,
@@ -1957,7 +1978,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             skipped_locked += 1
             continue
         sent_ok = False
+        look = (_instant_hours.LastLook(
+                    account_id, fan_id, c.last_in_at,
+                    ignore_welcome=(fan_id in turn_handoff_ids))
+                if c.instant else None)
         try:
+            # With instant hours on, a run for one fan may overlap the sweep: read
+            # the thread again now that the lease is ours.
+            if hours is not None:
+                _moved = await (look() if look is not None else _thread_moved_on(
+                    account_id, fan_id, c.last_in_at,
+                    ignore_welcome=(fan_id in turn_handoff_ids)))
+                if _moved:
+                    stale_drops[_moved] += 1
+                    continue
             f = fans.get(fan_id) or Fan(account_id=str(account_id), fan_id=fan_id)
             # ── The runaway cut, executed under the lease. His last message from
             # this lane is the gather-close PPV (when the folder knob is set),
@@ -2223,12 +2257,24 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
             send_failed = False
             first_no_id = False
+            stopped = ""            # instant only: why a bubble was held back
             for idx, part in enumerate(parts):
                 # Hold each bubble for the time it'd take to TYPE it (~typing_wpm),
                 # showing the live "...is typing" bubble during the wait if enabled.
-                await hold_with_typing(account_id, fan_id,
-                                       typing_delay_seconds(part, typing_wpm),
-                                       typing_indicator=typing_indicator)
+                if look is None:
+                    await hold_with_typing(account_id, fan_id,
+                                           typing_delay_seconds(part, typing_wpm),
+                                           typing_indicator=typing_indicator)
+                else:
+                    stopped = await _instant_hours.hold(
+                        account_id, fan_id,
+                        quiet_s=(_instant_hours.quiet_seconds(
+                            c.last_body, c.last_in_at, datetime.utcnow(), random.Random())
+                            if idx == 0 else 0.0),
+                        typing_s=_instant_hours.typing_seconds(part),
+                        typing_indicator=typing_indicator, look=look)
+                    if stopped:
+                        break
                 try:
                     result = await asyncio.to_thread(client.send_message, fan_id, part)
                 except Exception as e:
@@ -2252,11 +2298,21 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         emit_live=True,  # WORKER→SSE bridge: surface the reply live
                     )
                     sent_ok = True
+                    if look is not None:
+                        look.sent(int(msg_id))
                 elif idx == 0:
                     first_no_id = True  # nothing landed → pause + retry next tick
                     break
             if send_failed:
                 continue
+            if stopped:
+                stale_drops[stopped] += 1
+                log.info("welcome_chatter_for_info held back a bubble account=%s fan=%s "
+                         "at=%d/%d reason=%s", account_id, fan_id, idx + 1, len(parts),
+                         stopped)
+                if not sent_ok:
+                    continue
+                parts, sticker_tag = parts[:idx], None
             if first_no_id and not sent_ok:
                 # 200 but no id on the first bubble: can't persist (message_id is the
                 # PK). Probe WHY first — an undeliverable fan (lapsed sub / deleted)
@@ -2342,7 +2398,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # Keep stored info current: refresh the profile when the gate says stale.
             await _maybe_refresh_profile(account_id, fan_id, c.fan_msg_n, now, f)
             sent += 1
-            if _jev_adv.armed and _model_ask:
+            instant_replies += c.instant
+            if _jev_adv.armed and _model_ask and not stopped:
                 await _sell_and_mark(
                     _jev_adv.turn(text=c.last_body, at=c.last_in_at,
                                   our_last_at=c.last_out_at,
@@ -2393,6 +2450,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "skipped_locked": skipped_locked,
         "skipped_cooldown": skipped_cooldown,
         "skipped_banned": skipped_banned,
+        "stale_drops": dict(stale_drops),
+        "instant_replies": instant_replies,
+        "instant_handed_off": instant_handed_off,
         "errors": errors,
         "cap_hit": cap_hit,
         "dry_run": dry_run,

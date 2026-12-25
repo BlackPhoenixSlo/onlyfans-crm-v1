@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  TIMEZONES, clockOptions, localTimeAtOffset, utcLabel, zoneOffsetNow,
+  TIMEZONES, clockColumns, clockOptions, localTimeAtOffset, storedClock, utcLabel, zoneOffsetNow,
 } from "./creatorClock";
 
 /**
@@ -20,6 +20,26 @@ describe("utcLabel", () => {
     // Zero is "unset" in the data model, but if something prints it, it prints
     // like the others rather than a bare "UTC".
     expect(utcLabel(0)).toBe("UTC+0");
+  });
+});
+
+describe("storedClock / clockColumns", () => {
+  it("round-trips every pick, UTC+0 and 'not set' included", () => {
+    for (const pick of [null, -8, 0, 2, ...clockOptions().map((o) => o.offset)]) {
+      const c = clockColumns(pick);
+      expect(storedClock(c.utc_offset, c.timezone)).toBe(pick);
+    }
+  });
+
+  it("keeps UTC+0 and 'not set' apart in what is stored", () => {
+    expect(clockColumns(0)).toEqual({ utc_offset: 0, timezone: "UTC" });
+    expect(clockColumns(null)).toEqual({ utc_offset: 0, timezone: null });
+  });
+
+  it("does not read a legacy zone as a fixed clock", () => {
+    expect(storedClock(0, "Europe/Ljubljana")).toBeNull();
+    expect(storedClock(-5, "Europe/Ljubljana")).toBe(-5);
+    expect(storedClock(undefined, undefined)).toBeNull();
   });
 });
 

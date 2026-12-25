@@ -58,6 +58,7 @@ from of_shapes import giphy_dm_id, has_video
 # because the two names are two FACTS that happen to coincide — the alias is
 # where "and they must" is written down.
 from automations.pacing import PICBACK_CEIL_S as _PICBACK_DEDUP_WINDOW_S
+from automations import _instant_hours
 from automations._common import message_created_at
 
 log = logging.getLogger("of-relay.webhook_dispatch")
@@ -437,7 +438,8 @@ async def _fan_paused_until(account_id: str, fan_id: int) -> datetime | None:
 
 
 async def _imminent_pending_job(
-    account_id: str, kind: str, fan_id: int, within_s: float
+    account_id: str, kind: str, fan_id: int, within_s: float,
+    *, instant_only: bool = False
 ) -> tuple[datetime, dict] | None:
     """The pending (account, kind) job already targeting THIS fan and due within
     `within_s` seconds — `(run_at, payload)` — or None if there is none.
@@ -472,6 +474,8 @@ async def _imminent_pending_job(
             p = json.loads(pj or "{}")
         except Exception:
             continue
+        if instant_only and not p.get("instant"):
+            continue
         # Three shapes because three producers name the fan differently: the chat
         # engines take a LIST (`only_fan_ids`), the funnel takes `test_fan`, and
         # the reaction lanes (image_reply / tip_reward) are single-fan jobs that
@@ -489,13 +493,15 @@ async def _imminent_pending_job(
 
 
 async def _has_imminent_pending_job(
-    account_id: str, kind: str, fan_id: int, within_s: float
+    account_id: str, kind: str, fan_id: int, within_s: float,
+    *, instant_only: bool = False
 ) -> bool:
     """Is a reaction already queued for this fan? → skip a second enqueue.
 
     The predicate form of `_imminent_pending_job`, for the callers that only ask
     the yes/no question."""
-    return await _imminent_pending_job(account_id, kind, fan_id, within_s) is not None
+    return await _imminent_pending_job(account_id, kind, fan_id, within_s,
+                                       instant_only=instant_only) is not None
 
 
 async def _blasted_recently(account_id: str) -> bool:
@@ -590,7 +596,10 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         # whether or not an automation would reply to him. Own try/except inside.
         await _scrape_after_blast(account_id, fan_id)
         cfg = await _load_config(account_id)
-        if cfg is None:
+        # Instant reply hours work on their own switch, with this one off too.
+        hours = await _instant_hours.load(account_id)
+        instant = hours is not None and hours.open_at(datetime.utcnow())
+        if cfg is None and not instant:
             return
         # Real-time model auto-mute: before dispatching an AI reply to an unchecked
         # $0 sender, verify whether they are a peer creator/model (profile info +
@@ -609,7 +618,10 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
             log.debug("w7_skip_terminal account=%s fan=%s", account_id, fan_id)
             return
 
-        delay = _response_delay(cfg)
+        instant = instant and kind in _instant_hours.KINDS
+        if cfg is None and not instant:
+            return
+        delay = _instant_hours.SETTLE_S if instant else _response_delay(cfg)
         # ai_chatter "backup" mode: the bot is the FALLBACK chatter — its reply
         # waits out the human SLA. We enqueue now with the SLA folded into the
         # delay; at fire time the run's "fan spoke last" gate re-checks, so a
@@ -661,8 +673,12 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         wait_s = max(0.0, (run_at - now).total_seconds())
 
         # Dedup over the FULL wait (cooldown remainder + delay) so a second
-        # message during the rest doesn't queue its own deferred job.
-        if await _has_imminent_pending_job(account_id, kind, fan_id, wait_s + _DEDUP_WINDOW_S):
+        # message during the rest doesn't queue its own deferred job. An instant
+        # reply only yields to another instant one: an ordinary job may be waiting
+        # behind a sweep that is minutes long.
+        if await _has_imminent_pending_job(account_id, kind, fan_id,
+                                           wait_s + _DEDUP_WINDOW_S,
+                                           instant_only=instant):
             log.debug("w7_skip_dedup account=%s kind=%s fan=%s", account_id, kind, fan_id)
             ax.wake_supervisor()  # still wake so the already-pending job drains
             return
@@ -672,7 +688,8 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         # `only_fan_ids` (gates still apply — see each automation's run()).
         payload = (
             {"test_fan": int(fan_id)} if kind == "reply_mass_funnel"
-            else {"only_fan_ids": [int(fan_id)], **(extra_payload or {})}
+            else {"only_fan_ids": [int(fan_id)], **(extra_payload or {}),
+                  **({"instant": True} if instant else {})}
         )
         await ax.enqueue_job(account_id, kind, payload=payload, run_at=run_at)
         # Wake now if due immediately; otherwise wake once the (possibly deferred)
@@ -682,8 +699,9 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         else:
             ax.wake_supervisor()
         log.info(
-            "w7_dispatch account=%s fan=%s kind=%s msg=%s wait=%.1fs%s",
+            "w7_dispatch account=%s fan=%s kind=%s msg=%s wait=%.1fs%s%s",
             account_id, fan_id, kind, message_id, wait_s,
+            " instant" if instant else "",
             " (deferred to cooldown end)" if deferred else "",
         )
     except Exception:

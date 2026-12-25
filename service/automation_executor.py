@@ -98,6 +98,17 @@ _MAX_CONCURRENT_RUNS = lane_config.resolve("AUTOMATION_MAX_CONCURRENT_RUNS", 4)
 # _bulk_sem. Independent → at most RUNS+BULK concurrent (fine: per-account OF
 # pacing + different accounts/sessions).
 _MAX_CONCURRENT_BULK = lane_config.resolve("AUTOMATION_MAX_CONCURRENT_BULK", 2)
+# Instant reply hours (automations/_instant_hours.py): one job per fan, and several
+# fans of ONE account at a time, which the (account, kind) lock below forbids for
+# everything else. Its own slots, so a creator's busy hour cannot hold up the other
+# accounts, and a cap per account so she cannot fill the lane alone either. Two runs
+# never share a fan: the in-flight key, the atomic claim and the fan lease each say so.
+_MAX_CONCURRENT_INSTANT = lane_config.resolve("AUTOMATION_MAX_CONCURRENT_INSTANT", 8)
+_MAX_INSTANT_PER_ACCOUNT = 4
+INSTANT_LIKE = '%"instant": true%'   # matches enqueue_job's json.dumps
+# Fan busy (lease or the short rest after a reply): look again soon, for a minute.
+_INSTANT_RETRY_S = 5
+_INSTANT_MAX_TRIES = 12
 _BULK_KINDS: frozenset[str] = frozenset({
     "scrape_chats", "push_to_sheets", "process_old_fans", "describe_media",
 })
@@ -178,6 +189,7 @@ def wake_supervisor() -> None:
 _run_sem: asyncio.Semaphore | None = None
 _bulk_sem: asyncio.Semaphore | None = None
 _inflight_pairs: set[tuple[str, str]] = set()
+_inflight_instant: set[tuple[str, str, int]] = set()  # (account, kind, fan)
 _inflight_tasks: set = set()
 
 
@@ -592,6 +604,7 @@ async def _claim_due_job(account_id: str, kind: str) -> _ClaimedJob | None:
                     ScheduledJob.kind.in_(kind_family(kind)),
                     ScheduledJob.status == "pending",
                     ScheduledJob.run_at <= now,
+                    ScheduledJob.payload_json.not_like(INSTANT_LIKE),
                 )
                 .order_by(ScheduledJob.run_at)
                 .limit(1)
@@ -602,6 +615,38 @@ async def _claim_due_job(account_id: str, kind: str) -> _ClaimedJob | None:
         row.status = "running"
         row.attempts = (row.attempts or 0) + 1
         return _ClaimedJob(id=row.id, payload_json=row.payload_json or "{}")
+
+
+async def _claim_job_by_id(job_id: int) -> dict | None:
+    """Claim ONE pending job and return its payload, or None if it is no longer
+    pending. The UPDATE is the claim, so two drains cannot both win it."""
+    async with get_session() as s:
+        won = (await s.execute(
+            update(ScheduledJob)
+            .where(ScheduledJob.id == job_id, ScheduledJob.status == "pending")
+            .values(status="running", attempts=func.coalesce(ScheduledJob.attempts, 0) + 1)
+        )).rowcount
+        if not won:
+            return None
+        raw = (await s.execute(
+            select(ScheduledJob.payload_json).where(ScheduledJob.id == job_id)
+        )).scalar_one()
+    return json.loads(raw or "{}")
+
+
+async def _due_instant_jobs() -> list[tuple[int, str, str, int]]:
+    """(job id, account, kind, fan) for every due instant job, oldest first."""
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(ScheduledJob.id, ScheduledJob.account_id, ScheduledJob.kind,
+                   ScheduledJob.payload_json)
+            .where(ScheduledJob.status == "pending",
+                   ScheduledJob.run_at <= datetime.utcnow(),
+                   ScheduledJob.payload_json.like(INSTANT_LIKE))
+            .order_by(ScheduledJob.run_at, ScheduledJob.id)
+        )).all()
+    return [(jid, aid, canonical_kind(kind), int(json.loads(pj)["only_fan_ids"][0]))
+            for jid, aid, kind, pj in rows]
 
 
 async def _mark_job(job_id: int, status: str, last_error: str | None) -> None:
@@ -640,6 +685,7 @@ async def _due_job_pairs() -> list[tuple[str, str]]:
                 .where(
                     ScheduledJob.status == "pending",
                     ScheduledJob.run_at <= now,
+                    ScheduledJob.payload_json.not_like(INSTANT_LIKE),
                 )
                 .group_by(ScheduledJob.account_id, ScheduledJob.kind)
             )
@@ -817,6 +863,8 @@ async def _materialize_due_rules() -> int:
                         ScheduledJob.kind.in_(kind_family(rule.kind)),
                         ScheduledJob.status.in_(("pending", "running")),
                         ScheduledJob.run_at <= now,
+                        # A fan's instant reply is not the sweep.
+                        ScheduledJob.payload_json.not_like(INSTANT_LIKE),
                     )
                     .limit(1)
                 )
@@ -1584,6 +1632,7 @@ async def run_once(
     *,
     payload: dict | None = None,
     job_id: int | None = None,
+    instant_job_id: int | None = None,
 ) -> dict:
     """Execute exactly one automation run for (account_id, kind) and return a
     summary dict. No loop, no sleeping, no supervisor — tests call this
@@ -1594,6 +1643,9 @@ async def run_once(
     "enqueue a scrape job → run_once → it executes" works). A test may also pass
     an explicit `payload` to bypass the queue. Every run writes an
     `automation_runs` row; a bound job is marked done/error/requeued.
+
+    `instant_job_id` runs that ONE job outside the (account, kind) lock: it is
+    scoped to a single fan, so it may overlap the sweep and other fans' replies.
     """
     load_automation_plugins()  # ensure P4 plugin modules under service/automations/ self-registered
     # Canonical from here down: the run row, the (account, kind) locks and the
@@ -1617,7 +1669,9 @@ async def run_once(
         # fresh job each tick (see _materialize_due_rules), so each tick still
         # errors once, visibly, while a truly retired kind errors once and
         # goes quiet.
-        if payload is None and job_id is None:
+        if instant_job_id is not None:
+            job_id = instant_job_id
+        elif payload is None and job_id is None:
             claimed = await _claim_due_job(account_id, kind)
             job_id = claimed.id if claimed is not None else None
         if job_id is not None:
@@ -1626,7 +1680,7 @@ async def run_once(
 
     # Don't stack a second run of the same (account, kind) over a slow one.
     lock = _run_locks[(account_id, kind)]
-    if lock.locked():
+    if instant_job_id is None and lock.locked():
         return {"status": "skipped", "reason": "in_flight"}
 
     # Dead-session account (OF "Wrong user." — creator got unlinked): paused
@@ -1640,6 +1694,12 @@ async def run_once(
     except Exception:
         log.warning("session_dead_check_failed account=%s", account_id, exc_info=True)
 
+    if instant_job_id is not None:
+        payload = await _claim_job_by_id(instant_job_id)
+        if payload is None:
+            return {"status": "skipped", "reason": "claimed_elsewhere"}
+        return await _execute_run(fn, account_id, kind, payload, instant_job_id)
+
     async with lock:
         if payload is None and job_id is None:
             claimed = await _claim_due_job(account_id, kind)
@@ -1649,48 +1709,52 @@ async def run_once(
                 except Exception:
                     payload = {}
                 job_id = claimed.id
-        payload = payload or {}
+        return await _execute_run(fn, account_id, kind, payload or {}, job_id)
 
-        run_id = await _open_run(account_id, kind)
-        t0 = time.monotonic()
-        try:
-            stats = await fn(account_id, payload, run_id=run_id) or {}
-            stats["duration_ms"] = int((time.monotonic() - t0) * 1000)
-            await _finalize_run(run_id, "ok", stats, None)
-            if job_id is not None:
-                await _mark_job(job_id, "done", None)
-            log.info(
-                "automation_run_ok account=%s kind=%s run_id=%s job=%s stats=%s",
-                account_id, kind, run_id, job_id, stats,
-            )
-            return {"status": "ok", "run_id": run_id, "job_id": job_id, **stats}
-        except asyncio.CancelledError:
-            # Shutdown / supervisor cancel: park the run, requeue the job.
-            await _finalize_run(run_id, "error", None, "cancelled")
-            if job_id is not None:
-                await _mark_job_failure(job_id, "cancelled")
-            raise
-        except Exception as e:
-            err = repr(e)[:2000]
-            log.warning(
-                "automation_run_failed account=%s kind=%s run_id=%s",
-                account_id, kind, run_id, exc_info=True,
-            )
-            dead_reason = account_health.is_session_dead_error(e)
-            if dead_reason:
-                try:
-                    if await account_health.mark_session_dead(account_id, dead_reason):
-                        log.warning(
-                            "account_session_dead account=%s kind=%s reason=%s — "
-                            "pausing this account's automations until the session probe recovers",
-                            account_id, kind, dead_reason,
-                        )
-                except Exception:
-                    log.warning("mark_session_dead_failed account=%s", account_id, exc_info=True)
-            await _finalize_run(run_id, "error", None, err)
-            if job_id is not None:
-                await _mark_job_failure(job_id, err)
-            return {"status": "error", "run_id": run_id, "job_id": job_id, "error": err}
+
+async def _execute_run(fn, account_id: str, kind: str, payload: dict,
+                       job_id: int | None) -> dict:
+    """The run itself, once the job is ours: run row, engine, bookkeeping."""
+    run_id = await _open_run(account_id, kind)
+    t0 = time.monotonic()
+    try:
+        stats = await fn(account_id, payload, run_id=run_id) or {}
+        stats["duration_ms"] = int((time.monotonic() - t0) * 1000)
+        await _finalize_run(run_id, "ok", stats, None)
+        if job_id is not None:
+            await _mark_job(job_id, "done", None)
+        log.info(
+            "automation_run_ok account=%s kind=%s run_id=%s job=%s stats=%s",
+            account_id, kind, run_id, job_id, stats,
+        )
+        return {"status": "ok", "run_id": run_id, "job_id": job_id, **stats}
+    except asyncio.CancelledError:
+        # Shutdown / supervisor cancel: park the run, requeue the job.
+        await _finalize_run(run_id, "error", None, "cancelled")
+        if job_id is not None:
+            await _mark_job_failure(job_id, "cancelled")
+        raise
+    except Exception as e:
+        err = repr(e)[:2000]
+        log.warning(
+            "automation_run_failed account=%s kind=%s run_id=%s",
+            account_id, kind, run_id, exc_info=True,
+        )
+        dead_reason = account_health.is_session_dead_error(e)
+        if dead_reason:
+            try:
+                if await account_health.mark_session_dead(account_id, dead_reason):
+                    log.warning(
+                        "account_session_dead account=%s kind=%s reason=%s — "
+                        "pausing this account's automations until the session probe recovers",
+                        account_id, kind, dead_reason,
+                    )
+            except Exception:
+                log.warning("mark_session_dead_failed account=%s", account_id, exc_info=True)
+        await _finalize_run(run_id, "error", None, err)
+        if job_id is not None:
+            await _mark_job_failure(job_id, err)
+        return {"status": "error", "run_id": run_id, "job_id": job_id, "error": err}
 
 
 # ── Supervisor ───────────────────────────────────────────────────────
@@ -1724,6 +1788,53 @@ async def _reconcile_orphans() -> None:
                  jobs.rowcount, runs.rowcount)
 
 
+async def _spawn_instant_runs() -> None:
+    """Start every due instant reply there is room for. Not queued on a semaphore:
+    what does not fit stays pending in the DB, and the wake at the end of each run
+    brings us straight back here to pick the oldest one."""
+    for job_id, aid, kind, fan in await _due_instant_jobs():
+        if len(_inflight_instant) >= _MAX_CONCURRENT_INSTANT:
+            return
+        key = (aid, kind, fan)
+        if (key in _inflight_instant
+                or sum(k[0] == aid for k in _inflight_instant) >= _MAX_INSTANT_PER_ACCOUNT):
+            continue
+        _inflight_instant.add(key)
+        t = asyncio.create_task(_run_instant(job_id, key))
+        _inflight_tasks.add(t)
+        t.add_done_callback(_inflight_tasks.discard)
+
+
+async def _run_instant(job_id: int, key: tuple[str, str, int]) -> None:
+    aid, kind, fan = key
+    paused = False
+    try:
+        res = await run_once(aid, kind, instant_job_id=job_id)
+        paused = res.get("reason") == "session_unlinked"
+        if res.get("skipped_locked") or res.get("skipped_cooldown"):
+            await _retry_instant(job_id, aid, kind)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("instant_run_failed account=%s kind=%s fan=%s",
+                    aid, kind, fan, exc_info=True)
+    finally:
+        _inflight_instant.discard(key)
+        if not paused:  # its job stays pending; waking now would spin on it
+            wake_supervisor()
+
+
+async def _retry_instant(job_id: int, account_id: str, kind: str) -> None:
+    async with get_session() as s:
+        payload = json.loads((await s.get(ScheduledJob, job_id)).payload_json)
+    tries = int(payload.get("instant_try") or 0) + 1
+    if tries > _INSTANT_MAX_TRIES:
+        return  # the sweep still sees him
+    await enqueue_job(account_id, kind, payload={**payload, "instant_try": tries},
+                      run_at=datetime.utcnow() + timedelta(seconds=_INSTANT_RETRY_S))
+    asyncio.get_running_loop().call_later(_INSTANT_RETRY_S, wake_supervisor)
+
+
 async def _drain_due_jobs_once() -> None:
     """One supervisor pass: materialize due rules → jobs, sweep expired leases,
     then spawn ONE bounded `run_once` per due (account, kind) pair. Bounded by
@@ -1744,6 +1855,8 @@ async def _drain_due_jobs_once() -> None:
     global _session_probe_task
     if _session_probe_task is None or _session_probe_task.done():
         _session_probe_task = asyncio.create_task(_probe_dead_sessions())
+
+    await _spawn_instant_runs()
 
     pairs = await _due_job_pairs()
     if not pairs:

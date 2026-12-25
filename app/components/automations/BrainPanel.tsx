@@ -43,8 +43,9 @@ import { type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import AudienceSection from "@/components/automations/AudienceSection";
 import FanProfilesSection from "@/components/automations/FanProfilesSection";
-import { clockOptions, localTimeAtOffset, localTimeIn, utcLabel, zoneOffsetNow }
-  from "@/lib/creatorClock";
+import {
+  clockColumns, clockOptions, localTimeAtOffset, localTimeIn, storedClock, utcLabel, zoneOffsetNow,
+} from "@/lib/creatorClock";
 import { useEnrichPersona } from "@/hooks/useAccountConfig";
 import { useStyleConfig, useSaveStyleConfig } from "@/hooks/useStyleConfig";
 
@@ -392,6 +393,7 @@ export default function BrainPanel() {
   // persona box and the list costs one Intl formatter per zone to derive. The
   // offsets only move at a DST boundary, which no editing session outlives.
   const clockChoices = useMemo(clockOptions, []);
+  const clock = storedClock(form?.utc_offset, form?.timezone);
 
   // ── Welcome AUTOMATION (the send_welcome rule), surfaced here in the Brain
   // now that its settings live here too. Find-or-create one rule per account. ──
@@ -759,6 +761,13 @@ export default function BrainPanel() {
     }
   }
 
+  function setClock(offset: number | null) {
+    const c = clockColumns(offset);
+    set("utc_offset", c.utc_offset);
+    // One clock: this retires any legacy zone on the row.
+    set("timezone", c.timezone);
+  }
+
   // 🪄 Enrich — propose values for the EMPTY canon slots, and derive HER CLOCK from
   // the resulting city. Nothing is saved here: the proposal lands in the form for the
   // operator to read and edit, then the normal Save writes it. The clock comes back
@@ -779,13 +788,13 @@ export default function BrainPanel() {
       const filled = Object.keys(res.proposed ?? {});
       setForm((f) => (f ? { ...f, persona_facts: res.facts ?? {} } : f));
       setEnrichedKeys(filled);
-      if (typeof res.utc_offset === "number" && res.utc_offset !== form.utc_offset) {
-        set("utc_offset", res.utc_offset);
-        if (form.timezone) set("timezone", null);
+      const clockChanged = res.utc_offset !== clock;
+      if (typeof res.utc_offset === "number" && clockChanged) {
+        setClock(res.utc_offset);
       }
       const bits: string[] = [];
       bits.push(filled.length ? `filled ${filled.length} field${filled.length === 1 ? "" : "s"}` : "nothing left to fill");
-      if (typeof res.utc_offset === "number" && res.utc_offset_changed) {
+      if (typeof res.utc_offset === "number" && clockChanged) {
         bits.push(`clock → ${utcLabel(res.utc_offset)}` +
                   (res.timezone ? ` (${res.timezone})` : ""));
       } else if (res.utc_offset == null) bits.push("clock unresolved — pick the creator's place below");
@@ -1097,28 +1106,22 @@ export default function BrainPanel() {
                 Creator clock (place &amp; time)
               </span>
               <select
-                value={String(form.utc_offset ?? 0)}
-                onChange={(e) => {
-                  const off = Number(e.target.value);
-                  set("utc_offset", off);
-                  // One clock: picking here retires any legacy zone on the row, so
-                  // the two can never disagree again on this account.
-                  if (form.timezone) set("timezone", null);
-                }}
+                value={clock === null ? "" : String(clock)}
+                onChange={(e) => setClock(e.target.value === "" ? null : Number(e.target.value))}
                 className={selectCls}
                 title="Where this creator is — and therefore what time it is there. This ONE value drives every clock: the time-of-day line in the welcome, the RIGHT-NOW line in every chat prompt, the sleep window and quiet hours. A fixed offset does not follow DST: move it an hour at the changeover (US Nov 1, EU Oct 25)."
               >
-                <option value="0">— not set (no clock in chat) —</option>
+                <option value="">— not set (no clock in chat) —</option>
                 {clockChoices.map((o) => (
                   <option key={o.offset} value={String(o.offset)}>{o.label}</option>
                 ))}
               </select>
-              {form.utc_offset ? (
+              {clock !== null ? (
                 <>
                   <span className="block text-[11px] text-fg-dim">
-                    local time there now: {localTimeAtOffset(form.utc_offset)}
+                    local time there now: {localTimeAtOffset(clock)}
                   </span>
-                  {form.timezone && (
+                  {form.timezone && form.timezone !== clockColumns(clock).timezone && (
                     <span
                       className="block text-[11px] text-amber-400"
                       title="A legacy IANA timezone is still stored on this row. It is IGNORED while the clock above is set, and pressing Save clears it. Until then it is the value a settings-transfer would copy."

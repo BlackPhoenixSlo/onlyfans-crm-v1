@@ -58,7 +58,7 @@ const GROUPS: { title: string; blurb: string; names: string[] }[] = [
     title: "Automation throughput",
     blurb:
       "Measured the ceiling that binds first as accounts are added — at 7 accounts this ran 23.5% utilized, so it saturates near 30. Bulk sweeps get their own slots so they can never starve a real-time reply.",
-    names: ["AUTOMATION_MAX_CONCURRENT_RUNS", "AUTOMATION_MAX_CONCURRENT_BULK"],
+    names: ["AUTOMATION_MAX_CONCURRENT_RUNS", "AUTOMATION_MAX_CONCURRENT_BULK", "AUTOMATION_MAX_CONCURRENT_INSTANT"],
   },
   {
     title: "Shared thread pool",

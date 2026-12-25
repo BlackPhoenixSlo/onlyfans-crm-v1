@@ -17,6 +17,13 @@ import { relay, type RelayContext } from "@/lib/relay";
 const KEY = "webhook-config";
 const BG_CTX: RelayContext = { priority: "background" };
 
+/** Hours on the creator's own clock when the AI answers right away. Each block is
+ *  ["HH:MM","HH:MM"]; an end before its start runs past midnight. */
+export interface InstantHours {
+  enabled: boolean;
+  blocks: [string, string][];
+}
+
 export interface WebhookConfig {
   enabled?: boolean;
   delay_seconds?: number;
@@ -30,12 +37,15 @@ export interface WebhookConfig {
   /** Show the fan OF's live "...is typing" bubble during the typing_wpm hold.
    *  ON by default for every account; set false to opt this account out. */
   typing_indicator?: boolean;
+  instant_hours?: InstantHours;
 }
 
 interface WebhookConfigResponse {
   account_id: string;
   config: WebhookConfig;
   defaults: WebhookConfig;
+  /** The creator's clock, or null when none is set. */
+  tz_offset_minutes?: number | null;
 }
 
 export function useWebhookConfig(accountId: string | null) {

@@ -18,6 +18,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Zap } from "lucide-react";
 
 import { Card } from "@/components/ui/primitives";
+import InstantHoursSection from "./InstantHoursSection";
 import { EditRawJsonButton } from "./JsonConfigModal";
 import {
   useWebhookConfig,
@@ -98,7 +99,7 @@ export default function WebhookDispatchTab({ accountId }: { accountId: string | 
     canSave: configLoaded,
     label: "Save instant-reply settings",
     saved: saveM.isSuccess,
-    error: saveM.isError ? "Save failed" : null,
+    error: saveM.isError ? saveM.error.message || "Save failed" : null,
     gateNote,
   };
   /** Beside that note, in BOTH controls: this config never polls, so without a
@@ -256,6 +257,12 @@ export default function WebhookDispatchTab({ accountId }: { accountId: string | 
             : "Off — replies arrive after the typing delay with no visible typing bubble."}
         </p>
       </div>
+
+      <InstantHoursSection
+        value={form.instant_hours ?? { enabled: false, blocks: [] }}
+        onChange={(instant_hours) => set({ instant_hours })}
+        tzOffsetMinutes={cfgQ.data?.tz_offset_minutes ?? null}
+      />
 
       <SaveRow {...save} className="gap-3 pt-1">
         {retry}

@@ -10,6 +10,10 @@ inbound DM, so the Settings toggle persists it through these owner-gated routes.
 
 Default (absent/NULL) → OFF — no account reacts in real time until enabled here.
 A global env kill-switch (W7_WEBHOOK_DISPATCH_DISABLED) overrides this.
+
+`instant_hours` ({"enabled", "blocks"}) has its own switch and works with the main
+one off; see automations/_instant_hours.py. Its blocks are in the creator's clock,
+which GET returns as `tz_offset_minutes` (null = not set, so it cannot be enabled).
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from auth import assert_account_owned
+from automations import _instant_hours, rhythm
 from db.engine import get_session
 from db.models import AccountAiConfig
 
@@ -37,7 +42,8 @@ _MAX_DELAY_S = 600
 def _defaults() -> dict:
     """The built-in OFF state — what the UI shows before anything is saved."""
     return {"enabled": False, "delay_seconds": 0, "jitter_seconds": 0,
-            "manual_yield_minutes": 1, "typing_wpm": 38, "typing_indicator": True}
+            "manual_yield_minutes": 1, "typing_wpm": 38, "typing_indicator": True,
+            "instant_hours": {"enabled": False, "blocks": _instant_hours.DEFAULT_BLOCKS}}
 
 
 def _validate_config(cfg: dict) -> dict:
@@ -74,7 +80,20 @@ def _validate_config(cfg: dict) -> dict:
     # typing_wpm hold so they see the bubble. Independent of typing_wpm pacing.
     if "typing_indicator" in cfg and cfg["typing_indicator"] is not None:
         out["typing_indicator"] = bool(cfg["typing_indicator"])
+    if cfg.get("instant_hours") is not None:
+        ih = cfg["instant_hours"]
+        if not isinstance(ih, dict):
+            raise HTTPException(422, "instant_hours must be an object")
+        try:
+            blocks = _instant_hours.clean_blocks(ih.get("blocks") or [])
+        except ValueError as e:
+            raise HTTPException(422, f"Instant reply hours: {e}")
+        out["instant_hours"] = {"enabled": bool(ih.get("enabled")), "blocks": blocks}
     return out
+
+
+def _tz_offset(row: AccountAiConfig | None) -> int | None:
+    return None if row is None else rhythm.tz_offset_for(row.timezone, row.utc_offset)
 
 
 @router.get("/admin/webhook-config")
@@ -88,7 +107,8 @@ async def get_webhook_config(account_id: str = Query(...)) -> dict[str, Any]:
             stored = json.loads(row.webhook_config_json) or {}
         except Exception:
             stored = {}
-    return {"account_id": account_id, "config": stored, "defaults": _defaults()}
+    return {"account_id": account_id, "config": stored, "defaults": _defaults(),
+            "tz_offset_minutes": _tz_offset(row)}
 
 
 class _ConfigBody(BaseModel):
@@ -103,6 +123,10 @@ async def put_webhook_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     now = datetime.utcnow()
     payload = json.dumps(clean)
     async with get_session() as s:
+        if (clean.get("instant_hours") or {}).get("enabled") and _tz_offset(
+                await s.get(AccountAiConfig, body.account_id)) is None:
+            raise HTTPException(
+                422, "Instant reply hours need this creator's timezone. Set it in the Brain first.")
         await s.execute(
             sqlite_insert(AccountAiConfig)
             .values(account_id=body.account_id, utc_offset=0,
