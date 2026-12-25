@@ -47,6 +47,18 @@ export const MASS_PLACEHOLDER_MIN = 5_000_000_000_000_000;
 // synthetic history — the WS pump never saw them, the DB seed is their only
 // render path — so the staleness rules below must never touch them.
 export const MASS_PLACEHOLDER_END = 6_000_000_000_000_000;
+
+/** Oldest id OF itself issued, in a thread ordered oldest→newest. Synthetic rows
+ *  (mass placeholders, ledger tips) sort by TIME but carry ids above every real
+ *  one, so a `since_id` taken from them filters out the whole thread. */
+export function oldestRealId(messages: readonly Pick<OFMessage, "id">[]): number | null {
+  for (const m of messages) {
+    const id = Number(m.id);
+    if (id > 0 && id < MASS_PLACEHOLDER_MIN) return id;
+  }
+  return null;
+}
+
 // A placeholder only exists to bridge the send→delivery window (OF's queue
 // can lag minutes on a big audience). Once a fresh page proves the thread's
 // history extends PAST the placeholder's send time by this much and OF still

@@ -19,7 +19,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-import { mergeOlderPage, mergeTopPage, orderThread, selectMessages, useChatMessages } from "@/hooks/useChatMessages";
+import { mergeOlderPage, mergeTopPage, oldestRealId, orderThread, selectMessages, useChatMessages } from "@/hooks/useChatMessages";
 import type { OFMessage } from "@/lib/relay";
 
 // The hook talks to the relay + an SSE event bus + a perf logger. Stub them all
@@ -526,5 +526,25 @@ describe("selectMessages", () => {
   it("returns the SAME reference when nothing changed (structural sharing)", () => {
     const rows = [msg(5), msg(6)];
     expect(selectMessages(rows, NOW)).toBe(rows);
+  });
+});
+
+// A ledger tip older than the loaded page sorts FIRST by time, so taking
+// messages[0].id as `since_id` filtered every real row out of the attribution
+// map and the whole thread lost its "Sent by …" labels.
+describe("oldestRealId", () => {
+  const tip = msg(6_000_000_000_011_635, { createdAt: "2026-05-01T00:00:00.000Z" });
+  const mass = msg(5_000_000_000_000_001);
+
+  it("skips synthetic rows sorted ahead of the first real one", () => {
+    const thread = orderThread([msg(12663205671657), tip, msg(12663204293433)]);
+    expect(thread[0].id).toBe(tip.id);
+    expect(oldestRealId(thread)).toBe(12663204293433);
+  });
+
+  it("skips optimistic and mass-placeholder ids, and is null without a real row", () => {
+    expect(oldestRealId([msg(-1), mass, msg(9)])).toBe(9);
+    expect(oldestRealId([tip, mass, msg(-1)])).toBeNull();
+    expect(oldestRealId([])).toBeNull();
   });
 });

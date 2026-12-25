@@ -18,7 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn, decodeHtmlEntities } from "@/lib/utils";
 import { openGroupTab } from "@/lib/groupChannel";
 
-import { messagesPaintKey, useChatMessages } from "@/hooks/useChatMessages";
+import { messagesPaintKey, oldestRealId, useChatMessages } from "@/hooks/useChatMessages";
 import { fetchOlderSeed, mergeSeedIntoMessages, useChatMessagesLocal } from "@/hooks/useChatMessagesLocal";
 import { useChatAttribution } from "@/hooks/useChatAttribution";
 import { useChatImageDesc } from "@/hooks/useChatImageDesc";
@@ -804,12 +804,7 @@ export function ChatSurface({
   // without thrashing every render — react-query treats the new
   // oldestId as a separate key and serves the previous data while the
   // wider fetch resolves.
-  const oldestVisibleId = useMemo(() => {
-    const first = mergedMessages[0]?.id;
-    if (first == null) return null;
-    const n = typeof first === "number" ? first : Number(first);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }, [mergedMessages]);
+  const oldestVisibleId = useMemo(() => oldestRealId(mergedMessages), [mergedMessages]);
   const attributionQ = useChatAttribution(accountId, fanId, oldestVisibleId);
   const attributionMap = attributionQ.data?.by_msg_id ?? null;
 
