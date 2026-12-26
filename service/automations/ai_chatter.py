@@ -5863,6 +5863,15 @@ _TURN_HOT = "hot"                  # the sexting ladder
 _TURN_LIFE_TIP = "life_tip"        # the cadence tip ask rides this ordinary turn
 _TURN_HOOK_UPSELL = "hook_upsell"  # after a buy: her reply, then a pack on his own words
 
+# The vision model's description is a caption, and asking for "2-3 things you can see"
+# got it read back as one: "soft smile, beard all trimmed, hair pushed back". Every
+# prompt that asks for a rating carries this one rule instead of its own detail count.
+_PIC_NOTES_RULE = (
+    "That description is your private notes, not your words. Pick the ONE thing in it "
+    "that gets you and say what it does to you, the way you'd text it. NEVER reuse the "
+    "notes' phrasing, NEVER list what's in the picture."
+)
+
 # The beats where a gif instead of words is the exact non-reaction they exist to
 # replace. On these the sticker protocol is withheld from the prompt entirely, rather
 # than generated and thrown away — a filter turns a bad reply into NO reply.
@@ -6284,10 +6293,9 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         # once, in the step-2 string below, and nowhere else.)
         need_block = (
             "HE JUST SENT YOU A PICTURE, NOT of his body — described in the history "
-            "as '[he sent: …]'. Name TWO things only someone who looked would "
-            "notice, RATE IT OUT OF 10 (dock a point for one, say what earns it "
-            "back), ONE line to keep it going. WARM, not sexual, never invent what "
-            "he sent. SHORT bubbles."
+            f"as '[he sent: …]'. {_PIC_NOTES_RULE} RATE IT OUT OF 10 (dock a point "
+            "for something in it, say what earns it back), ONE line to keep it "
+            "going. WARM, not sexual, never invent what he sent. SHORT bubbles."
         )
         presented = []
         ask = False
@@ -6309,11 +6317,10 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         # answer to "are you a bot".
         need_block = (
             "HE JUST SENT YOU A PICTURE OF HIMSELF — described in the history as "
-            "'[he sent: …]'. React to THAT and stay on it. Name 2-3 things you can "
-            "only know by looking (specific beats flattering), GIVE A SCORE OUT OF "
-            "10 as a number — never a flat 10, dock a point for one named thing and "
-            "say what earns it back — then finish on what you'd do with it, one "
-            "filthy present-tense line."
+            f"'[he sent: …]'. React to THAT and stay on it. {_PIC_NOTES_RULE} GIVE A "
+            "SCORE OUT OF 10 as a number — never a flat 10, dock a point for one "
+            "named thing and say what earns it back — then finish on what you'd do "
+            "with it, one filthy present-tense line."
         )
         if sell.close and content_ask:
             # He sent a picture AND asked for something in the same breath. Here the
@@ -6332,7 +6339,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
             )
         need_block += (
             "\nSHORT bubbles, the way you'd type it. GOOD: "
-            '"grooming\'s good, glad ur not fully shaved" / "8.5 — losing half a '
+            '"glad u didnt shave it all off, i like that" / "8.5, losing half a '
             'point cause ur not all the way hard yet, i wanna see that"\n'
             "Never name anything not in the description."
         )
@@ -6805,6 +6812,16 @@ _RATING_SCORE_RE = re.compile(
     rf"|\b(?:solid|strong|a|an)\s+{_RATING_WORD}\b{_RATING_END}",
     re.I | re.M)
 
+# The describer's adjective + noun, which nobody texts ("soft smile", "thick girth").
+# Both halves are required: the notes' OBJECTS ("laundry basket", "string lights") are
+# the proof she looked, and must stay sayable.
+_NOTES_SPEAK_RE = re.compile(
+    r"\b(?:soft|gentle|warm|genuine|slight|subtle|relaxed|confident|intense|piercing|"
+    r"striking|chiseled|sculpted|rugged|thick|moderate|prominent|visible|tight|firm|"
+    r"well[- ]groomed|neatly[- ]trimmed)\s+"
+    r"(?:smile|grin|smirk|expression|gaze|stare|features|jawline|beard|stubble|"
+    r"physique|build|torso|girth|grip|veins|shaft)\b", re.I)
+
 
 async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
                               account_id: str, fan_id: int) -> tuple[str, bool, bool]:
@@ -6826,6 +6843,10 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     If the re-ask also comes back bare, the original ships: a weak reaction still beats
     silence, which is what the whole incident was about.
 
+    A rating that reads the photo notes back (`_NOTES_SPEAK_RE`) takes the same one
+    re-ask, but never at the price of the number: a scored first draft is only replaced
+    by a retry that is scored AND clean.
+
     `raw` arrives with the protocol markers ALREADY parsed off, and the re-ask is
     stripped the same way, because it may only rewrite WORDS. The offer decision was
     made by the first pass with the whole prompt in front of it, so a re-ask that
@@ -6836,20 +6857,22 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     # `not raw` short-circuits the one path guaranteed to send nothing anyway: an empty
     # draft trivially has no number, and re-asking it bills a second full-prompt call
     # with an empty assistant turn just to produce a second empty reply.
-    if not raw or _RATING_SCORE_RE.search(raw):
+    scored = bool(_RATING_SCORE_RE.search(raw))
+    copied = _NOTES_SPEAK_RE.search(raw)
+    if not raw or (scored and not copied):
         return raw, False, False
-    log.info("ai_chatter rating had no score account=%s fan=%s — re-asking",
-             account_id, fan_id)
+    log.info("ai_chatter rating re-ask account=%s fan=%s scored=%s copied=%s",
+             account_id, fan_id, scored, copied and copied.group(0))
+    wrong = ("That's not a rating — you didn't give him a number." if not scored else
+             f'"{copied.group(0)}" is a photo caption, not a text.')
     res = await llm_client.chat(
         model=model,
         messages=msgs + [
             {"role": "assistant", "content": raw},
             {"role": "user", "content":
-             "That's not a rating — you didn't give him a number. Say it again "
-             "properly: name two or three things you can actually see in what he "
-             "sent, then score it out of 10 and say what cost him the missing "
-             "points. Short bubbles, same voice, and the SAME LANGUAGE you were "
-             "already writing in."},
+             f"{wrong} Say it again properly. {_PIC_NOTES_RULE} Then score it out "
+             "of 10 and say what cost him the missing points. Short bubbles, same "
+             "voice, and the SAME LANGUAGE you were already writing in."},
         ],
         purpose=_PURPOSE,
         account_id=account_id,
@@ -6859,7 +6882,7 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     retry, _ = _parse_offer_marker((res.content or "").strip())
     retry, _ = cat_stickers.parse_marker(retry)
     retry, _ = _sell_signal.parse(retry)
-    if _RATING_SCORE_RE.search(retry):
+    if _RATING_SCORE_RE.search(retry) and not (scored and _NOTES_SPEAK_RE.search(retry)):
         return retry, True, True
     return raw, True, False
 
@@ -9207,7 +9230,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     account_id=account_id, fan_id=fan_id, engine=_PURPOSE,
                     via=_jev_adv.with_wide(_wide, _model_ask))
 
-            # A rating with no number in it is not a rating — re-ask once. Placed AFTER
+            # A rating with no number, or one that reads the notes back — re-ask once. AFTER
             # the marker parse on purpose; see _scored_or_re_asked for why.
             #
             # SCOPED TO `_TURN_RATE_PIC` ON PURPOSE, and the reason is worth stating

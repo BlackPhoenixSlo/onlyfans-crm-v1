@@ -254,7 +254,7 @@ async def _described_pool(account_id: str, seen: set[int],
     return out
 
 async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
-    """Drop anything with someone else in it.
+    """Drop anything with someone else in it — or a photo with nobody in it.
 
     🚨 Operator ruling 2026-08-11, marked "very important": unless he asked for
     company, she is ALONE in what he gets. A fan who asked for her and was sent
@@ -275,6 +275,9 @@ async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
 
       * confirmed company  → DROPPED. This is the rule, and it is absolute.
       * confirmed solo     → first.
+      * a photo of nobody  → DROPPED. `people_count: 0` is the agency's own cards
+        ("Upsell 1 / TARGET PRICE $25+"), receipts and promo art; three of those
+        went to a fan as a $10 set. PHOTOS ONLY: a real clip can open on black.
       * never asked        → kept, behind the confirmed. Composition consumes
         this order, so an unknown is only reached once the certain ones are out.
 
@@ -285,14 +288,17 @@ async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
         return []
     async with get_session() as s:
         rows = (await s.execute(
-            select(VaultItem.media_id, VaultItem.ai_fields_json).where(
+            select(VaultItem.media_id, VaultItem.kind, VaultItem.ai_fields_json).where(
                 VaultItem.account_id == str(account_id),
                 VaultItem.media_id.in_(media_ids))
         )).all()
-    fields = {int(m): (load_json(blob, {}) or {}) for m, blob in rows}
+    fields = {int(m): (load_json(blob, {}) or {}) for m, _, blob in rows}
+    photos = {int(m) for m, kind, _ in rows if kind == "photo"}
     solo, unknown = [], []
     for mid in media_ids:
         f = fields.get(mid, {})
+        if mid in photos and f.get("people_count") == 0:
+            continue
         if vault_scripts.is_solo(f):
             solo.append(mid)
         elif not vault_scripts.solo_known(f):
